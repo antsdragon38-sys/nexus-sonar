@@ -1,16 +1,15 @@
-"""Dashboard web Flask avec Chart.js pour visualisation en temps réel."""
 from flask import Flask, render_template_string, jsonify
-from datetime import datetime
-import json
+from collections import deque
 
 app = Flask(__name__)
 
-# État global partagé avec le scanner
 ETAT = {
-    "signaux": [],  # Liste des derniers signaux
+    "signaux": [],
     "stats": {},
-    "derniere_maj": None,
-    "statut": "démarrage",
+    "marche": [],
+    "logs": deque(maxlen=50), # Garde les 50 derniers logs
+    "scan_status": "Initialisation...",
+    "scan_en_cours": False
 }
 
 DASHBOARD_HTML = """
@@ -18,226 +17,133 @@ DASHBOARD_HTML = """
 <html lang="fr">
 <head>
     <meta charset="UTF-8">
-    <title>Sonar 01 — Dashboard</title>
+    <title>Sonar 01 — Centre de Contrôle</title>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-            background: linear-gradient(135deg, #0f0f1e 0%, #1a1a2e 100%);
-            color: #ffffff;
-            padding: 30px;
-            min-height: 100vh;
-        }
-        h1 {
-            font-size: 32px;
-            background: linear-gradient(90deg, #00d97e, #4d96ff);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            margin-bottom: 8px;
-        }
-        .subtitle { color: #888; margin-bottom: 30px; font-size: 14px; }
-        .grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-            gap: 20px;
-            margin-bottom: 30px;
-        }
-        .card {
-            background: rgba(255,255,255,0.05);
-            border: 1px solid rgba(255,255,255,0.1);
-            border-radius: 16px;
-            padding: 24px;
-            backdrop-filter: blur(10px);
-        }
-        .card-label { color: #888; font-size: 12px; text-transform: uppercase; letter-spacing: 1px; }
-        .card-value { font-size: 32px; font-weight: 700; margin-top: 8px; }
-        .positive { color: #00d97e; }
-        .negative { color: #ff3b30; }
-        .neutral { color: #ffd93d; }
-        .signaux-table {
-            width: 100%;
-            border-collapse: collapse;
-            background: rgba(255,255,255,0.03);
-            border-radius: 12px;
-            overflow: hidden;
-        }
-        .signaux-table th {
-            background: rgba(255,255,255,0.08);
-            padding: 12px;
-            text-align: left;
-            font-size: 12px;
-            text-transform: uppercase;
-            color: #aaa;
-        }
-        .signaux-table td {
-            padding: 14px 12px;
-            border-bottom: 1px solid rgba(255,255,255,0.05);
-        }
-        .badge {
-            display: inline-block;
-            padding: 4px 12px;
-            border-radius: 20px;
-            font-size: 11px;
-            font-weight: 700;
-        }
-        .badge-long { background: rgba(0,217,126,0.2); color: #00d97e; }
-        .badge-short { background: rgba(255,59,48,0.2); color: #ff3b30; }
-        .chart-container {
-            background: rgba(255,255,255,0.03);
-            border-radius: 16px;
-            padding: 24px;
-            margin-top: 30px;
-        }
-        .status-badge {
-            display: inline-block;
-            padding: 6px 14px;
-            border-radius: 20px;
-            font-size: 12px;
-            background: rgba(0,217,126,0.2);
-            color: #00d97e;
-            margin-left: 12px;
-        }
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #0a0a0f; color: #e0e0e0; padding: 20px; }
+        .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 25px; border-bottom: 1px solid #1f1f2e; padding-bottom: 15px; }
+        h1 { font-size: 28px; color: #00d97e; display: flex; align-items: center; gap: 10px; }
+        .live-dot { width: 12px; height: 12px; background: #00d97e; border-radius: 50%; animation: pulse 2s infinite; }
+        @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(0,217,126,0.7); } 70% { box-shadow: 0 0 0 10px rgba(0,217,126,0); } 100% { box-shadow: 0 0 0 0 rgba(0,217,126,0); } }
+        .status-bar { font-size: 14px; color: #888; background: #12121a; padding: 10px 15px; border-radius: 8px; border-left: 4px solid #4d96ff; margin-bottom: 25px; }
+        .main-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+        .panel { background: #12121a; border: 1px solid #1f1f2e; border-radius: 12px; padding: 20px; }
+        .panel-title { font-size: 16px; color: #fff; margin-bottom: 15px; border-bottom: 1px solid #1f1f2e; padding-bottom: 10px; display: flex; align-items: center; gap: 8px; }
+        .table-market { width: 100%; border-collapse: collapse; font-size: 14px; }
+        .table-market th { text-align: left; padding: 10px; color: #888; border-bottom: 1px solid #1f1f2e; }
+        .table-market td { padding: 10px; border-bottom: 1px solid #0a0a0f; }
+        .up { color: #00d97e; } .down { color: #ff3b30; } .neutral { color: #ffd93d; }
+        .console { background: #000; border: 1px solid #333; border-radius: 8px; padding: 15px; height: 400px; overflow-y: auto; font-family: 'Courier New', monospace; font-size: 13px; color: #00d97e; }
+        .console div { margin-bottom: 5px; line-height: 1.4; }
+        .signaux-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 15px; margin-top: 20px; }
+        .signal-card { background: #1a1a2e; border-left: 4px solid #888; padding: 15px; border-radius: 6px; }
+        .signal-card.LONG { border-color: #00d97e; } .signal-card.SHORT { border-color: #ff3b30; }
+        .badge { padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; }
+        .bg-green { background: rgba(0,217,126,0.2); color: #00d97e; } .bg-red { background: rgba(255,59,48,0.2); color: #ff3b30; }
     </style>
 </head>
 <body>
-    <h1>🎯 Sonar 01 <span class="status-badge" id="status">● LIVE</span></h1>
-    <p class="subtitle">Plateforme d'intelligence de marché — Données temps réel Binance</p>
-
-    <div class="grid">
-        <div class="card">
-            <div class="card-label">Signaux aujourd'hui</div>
-            <div class="card-value positive" id="signaux-jour">0</div>
+    <div class="header">
+        <h1><div class="live-dot"></div> SONAR 01</h1>
+        <div style="font-size: 14px; color: #888;">Plateforme d'Intelligence H24</div>
+    </div>
+    <div class="status-bar" id="status-bar">⏳ Chargement...</div>
+    <div class="main-grid">
+        <div class="panel">
+            <div class="panel-title">📊 Marché en direct (Watchlist)</div>
+            <table class="table-market">
+                <thead><tr><th>Paire</th><th>Prix</th><th>24h</th><th>Tendance</th><th>RSI</th></tr></thead>
+                <tbody id="market-tbody">
+                    <tr><td colspan="5" style="color: #666; text-align: center;">Chargement des marchés...</td></tr>
+                </tbody>
+            </table>
         </div>
-        <div class="card">
-            <div class="card-label">Winrate global</div>
-            <div class="card-value" id="winrate">—</div>
+        <div class="panel">
+            <div class="panel-title">💻 Console d'activité en direct</div>
+            <div class="console" id="console"><div>Connexion au flux de données...</div></div>
         </div>
-        <div class="card">
-            <div class="card-label">Profit Factor</div>
-            <div class="card-value" id="pf">—</div>
-        </div>
-        <div class="card">
-            <div class="card-label">Drawdown max</div>
-            <div class="card-value negative" id="dd">—</div>
+        <div class="panel" style="grid-column: 1 / -1;">
+            <div class="panel-title">🚀 Signaux validés (Aujourd'hui)</div>
+            <div class="signaux-grid" id="signaux-grid">
+                <div style="color: #666; font-size: 14px;">Aucun signal validé pour l'instant. Le bot analyse le marché...</div>
+            </div>
         </div>
     </div>
-
-    <div class="chart-container">
-        <h2 style="margin-bottom: 20px; font-size: 18px;">📈 Derniers signaux</h2>
-        <table class="signaux-table">
-            <thead>
-                <tr>
-                    <th>Heure</th>
-                    <th>Paire</th>
-                    <th>Direction</th>
-                    <th>Prix</th>
-                    <th>Probabilité</th>
-                    <th>Régime</th>
-                </tr>
-            </thead>
-            <tbody id="signaux-tbody">
-                <tr><td colspan="6" style="text-align: center; color: #666;">En attente de signaux...</td></tr>
-            </tbody>
-        </table>
-    </div>
-
-    <div class="chart-container">
-        <h2 style="margin-bottom: 20px; font-size: 18px;">💰 Évolution du capital</h2>
-        <canvas id="capitalChart" height="100"></canvas>
-    </div>
-
     <script>
-        async function majDashboard() {
+        async function fetchData() {
             try {
                 const r = await fetch('/api/etat');
                 const data = await r.json();
                 
-                document.getElementById('signaux-jour').textContent = data.nb_signaux;
-                document.getElementById('winrate').textContent = data.stats.winrate ? data.stats.winrate.toFixed(1) + '%' : '—';
-                document.getElementById('winrate').className = 'card-value ' + (data.stats.winrate >= 50 ? 'positive' : 'negative');
-                document.getElementById('pf').textContent = data.stats.pf ? data.stats.pf.toFixed(2) : '—';
-                document.getElementById('dd').textContent = data.stats.max_dd ? data.stats.max_dd.toFixed(1) + '%' : '—';
-                
-                const tbody = document.getElementById('signaux-tbody');
-                if (data.signaux.length === 0) {
-                    tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #666;">En attente de signaux...</td></tr>';
-                } else {
-                    tbody.innerHTML = data.signaux.slice(-10).reverse().map(s => `
-                        <tr>
-                            <td>${s.heure}</td>
-                            <td><b>${s.symbole}</b></td>
-                            <td><span class="badge badge-${s.direction.toLowerCase()}">${s.direction}</span></td>
-                            <td>${s.prix}</td>
-                            <td>${(s.probabilite * 100).toFixed(0)}%</td>
-                            <td>${s.regime}</td>
-                        </tr>
-                    `).join('');
+                document.getElementById('status-bar').innerHTML = data.scan_en_cours ? 
+                    `<span style="color: #4d96ff;">🔄 ${data.scan_status}</span>` : 
+                    `<span style="color: #00d97e;">✅ ${data.scan_status}</span>`;
+
+                if (data.marche && data.marche.length > 0) {
+                    document.getElementById('market-tbody').innerHTML = data.marche.map(m => {
+                        const varClass = m.variation > 0 ? 'up' : 'down';
+                        const tendClass = m.tendance === 'Haussier' ? 'up' : 'down';
+                        const rsiClass = m.rsi > 70 ? 'down' : (m.rsi < 30 ? 'up' : 'neutral');
+                        return `<tr><td><b>${m.symbole}</b></td><td>${m.prix.toFixed(4)}</td><td class="${varClass}">${m.variation > 0 ? '+' : ''}${m.variation.toFixed(2)}%</td><td class="${tendClass}">${m.tendance}</td><td class="${rsiClass}">${m.rsi.toFixed(1)}</td></tr>`;
+                    }).join('');
                 }
-                
-                // Courbe capital
-                if (data.courbe && data.courbe.length > 0 && !window.capitalChartInstance) {
-                    const ctx = document.getElementById('capitalChart').getContext('2d');
-                    window.capitalChartInstance = new Chart(ctx, {
-                        type: 'line',
-                        data: {
-                            labels: data.courbe.map((_, i) => i + 1),
-                            datasets: [{
-                                label: 'Capital',
-                                data: data.courbe,
-                                borderColor: '#00d97e',
-                                backgroundColor: 'rgba(0,217,126,0.1)',
-                                fill: true,
-                                tension: 0.3,
-                            }]
-                        },
-                        options: {
-                            responsive: true,
-                            plugins: { legend: { display: false } },
-                            scales: {
-                                x: { ticks: { color: '#888' }, grid: { color: 'rgba(255,255,255,0.05)' } },
-                                y: { ticks: { color: '#888' }, grid: { color: 'rgba(255,255,255,0.05)' } }
-                            }
-                        }
-                    });
+
+                const consoleDiv = document.getElementById('console');
+                if (data.logs && data.logs.length > 0) {
+                    const isScrolledToBottom = consoleDiv.scrollHeight - consoleDiv.clientHeight <= consoleDiv.scrollTop + 50;
+                    consoleDiv.innerHTML = data.logs.map(l => `<div>${l}</div>`).join('');
+                    if (isScrolledToBottom) consoleDiv.scrollTop = consoleDiv.scrollHeight;
                 }
-            } catch (e) {
-                console.error('Erreur maj dashboard:', e);
-            }
+
+                const signauxDiv = document.getElementById('signaux-grid');
+                if (data.signaux && data.signaux.length > 0) {
+                    signauxDiv.innerHTML = data.signaux.map(s => `
+                        <div class="signal-card ${s.direction}">
+                            <div style="display: flex; justify-content: space-between; margin-bottom: 10px;">
+                                <b style="font-size: 16px;">${s.symbole}</b>
+                                <span class="badge ${s.direction === 'LONG' ? 'bg-green' : 'bg-red'}">${s.direction}</span>
+                            </div>
+                            <div style="font-size: 13px; color: #aaa;">Entrée : ${s.prix}</div>
+                            <div style="font-size: 13px; color: #aaa;">Prob : ${(s.probabilite*100).toFixed(0)}%</div>
+                        </div>`).join('');
+                }
+            } catch (e) { console.error(e); }
         }
-        
-        majDashboard();
-        setInterval(majDashboard, 30000);  // Toutes les 30 secondes
+        fetchData();
+        setInterval(fetchData, 5000);
     </script>
 </body>
 </html>
 """
 
-
 @app.route("/")
 def index():
     return render_template_string(DASHBOARD_HTML)
 
-
 @app.route("/api/etat")
 def api_etat():
     return jsonify({
-        "signaux": ETAT["signaux"][-20:],
-        "stats": ETAT["stats"],
-        "nb_signaux": len(ETAT["signaux"]),
-        "courbe": ETAT.get("courbe", []),
+        "signaux": ETAT["signaux"][-10:],
+        "marche": ETAT["marche"],
+        "logs": list(ETAT["logs"]),
+        "scan_status": ETAT["scan_status"],
+        "scan_en_cours": ETAT["scan_en_cours"]
     })
 
+def mettre_a_jour_scan_status(status: str, en_cours: bool):
+    ETAT["scan_status"] = status
+    ETAT["scan_en_cours"] = en_cours
 
-def mettre_a_jour_stats(stats: dict, courbe: list = None):
-    """Appelé depuis live_scanner pour mettre à jour le dashboard."""
+def mettre_a_jour_marche(data: list):
+    ETAT["marche"] = data
+
+def ajouter_log(message: str):
+    from datetime import datetime
+    ETAT["logs"].append(f"[{datetime.now().strftime('%H:%M:%S')}] {message}")
+
+def mettre_a_jour_stats(stats: dict):
     ETAT["stats"] = stats
-    if courbe is not None:
-        ETAT["courbe"] = courbe
-
 
 def ajouter_signal(signal: dict):
-    """Appelé depuis live_scanner quand un signal est validé."""
     ETAT["signaux"].append(signal)
-    if len(ETAT["signaux"]) > 200:
-        ETAT["signaux"] = ETAT["signaux"][-100:]

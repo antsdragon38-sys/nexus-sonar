@@ -1,147 +1,146 @@
-import datetime
-import os
 import time
-import urllib.error
-from threading import Thread
-from typing import Any, Dict, Optional
+from datetime import datetime
+from typing import Set
 
-from flask import Flask
-
-from config import BOUGIE_SECONDES, FUSEAU, TIMEFRAME, WARMUP
-from data_client import (
-    ajouter_indicateurs,
-    envoyer_telegram,
-    fetch_klines,
-    get_symboles,
-    taux_eur,
-)
+from config import TIMEFRAME, SYMBOLES_DEFAUT
+from data_client import ajouter_indicateurs, fetch_klines, get_symboles
 from validator import CandidateSignal, MarketContext, VerifiedSignal, nexus_validate
+from graphiques import graphique_signal
+from conseiller import Conseiller
+import dashboard
+import telegram
 
-app = Flask(__name__)
-derniers_signaux: Dict[str, datetime.datetime] = {}
-etat: Dict[str, Any] = {
-    "dernier_scan": None,
-    "symboles": 0,
-    "alertes": 0,
-    "rejets": 0,
-    "attentes": 0,
-    "erreurs": 0,
-}
+CONSEILLER = Conseiller()
 
+def scanner_une_fois(deja_envoyes: Set[str]) -> int:
+    try:
+        symboles = get_symboles()
+    except Exception:
+        symboles = SYMBOLES_DEFAUT
 
-@app.route("/")
-def home() -> str:
-    return (
-        f"Nexus Sonar en ligne | dernier scan : {etat['dernier_scan']} | "
-        f"{etat['symboles']} cryptos | {etat['alertes']} validés | "
-        f"{etat['attentes']} wait | {etat['rejets']} rejetés | {etat['erreurs']} erreurs"
-    )
+    dashboard.mettre_a_jour_scan_status(f"Scan démarré sur {len(symboles)} cryptos...", True)
+    signaux_envoyes = 0
+    marche_data = []
 
-
-def formater_message(v: VerifiedSignal, eur: Optional[float]) -> str:
-    titre = "🚨 URGENCE VOLUME" if v.source_type == "volume" else "🟢 SIGNAL TENDANCE"
-    prix, stop = v.entry_price, v.stop_price
-    en_eur = (lambda x: f" (≈ {x / eur:.4f} €)") if eur else (lambda _: "")
-    cloture = v.timestamp + datetime.timedelta(seconds=BOUGIE_SECONDES)
-    heure = f"{cloture:%H:%M} UTC"
-    if FUSEAU:
-        heure += f" ({cloture.tz_localize('UTC').tz_convert(FUSEAU):%H:%M} Paris)"
-
-    return (
-        f"{titre} : <b>{v.symbole}</b> [{v.regime}]\n\n"
-        f"💰 Prix : {prix:.4f} USDT{en_eur(prix)}\n"
-        f"🛑 Stop-loss : {stop:.4f} USDT{en_eur(stop)} ({(stop / prix - 1) * 100:.1f} %)\n"
-        f"🎯 Confiance Nexus : {v.probability * 100:.1f} %\n"
-        f"📊 RSI : {v.rsi:.1f}\n"
-        f"🔊 Volume : {v.vol_ratio:.1f}x la moyenne\n"
-        f"🕒 Bougie close à {heure}"
-    )
-
-
-def scanner_une_fois() -> None:
-    symboles = get_symboles()
-    etat["symboles"] = len(symboles)
-    print(f"{datetime.datetime.now():%H:%M:%S} - scan de {len(symboles)} cryptos...")
-    maintenant_ms = time.time() * 1000
-    eur = taux_eur()
-
-    for symbole in symboles:
+    for s in symboles:
         try:
-            df = fetch_klines(symbole, interval=TIMEFRAME, limit=100)
-            df = df[df["ct"] < maintenant_ms]
-            if len(df) < WARMUP:
+            df = fetch_klines(s, interval=TIMEFRAME, limit=250)
+            if df.empty or len(df) < 210:
                 continue
-
+            
             df = ajouter_indicateurs(df)
-            last = df.iloc[-1]
-            is_vol = bool(last["sig_volume"])
-            is_trend = bool(last["sig_tendance"])
-            if not (is_vol or is_trend):
+            idx = len(df) - 2
+            row = df.iloc[idx]
+            
+            # Mise à jour des données du marché pour le Dashboard
+            marche_data.append({
+                "symbole": s.replace("USDT", ""),
+                "prix": float(row["close"]),
+                "rsi": float(row["rsi"]),
+                "tendance": "Haussier" if row["close"] > row["ema200"] else "Baissier",
+                "variation": float(row["close"] / df.iloc[idx - 1]["close"] - 1) * 100
+            })
+
+            direction = None
+            if row["sig_long"]:
+                direction = "LONG"
+            elif row["sig_short"]:
+                direction = "SHORT"
+            
+            if direction is None:
                 continue
 
-            candidate = CandidateSignal(
-                symbole=symbole,
-                direction="LONG",
-                source_type="volume" if is_vol else "tendance",
-                entry_price=float(last["close"]),
-                stop_price=float(last["stop"]),
-                timestamp=last["time"],
+            cle_unique = f"{s}_{direction}_{row['time']}"
+            if cle_unique in deja_envoyes:
+                continue
+
+            dashboard.ajouter_log(f"🚀 Signal potentiel détecté sur {s} ({direction}) - Validation Nexus en cours...")
+            
+            entry_price = float(row["close"])
+            atr_val = float(row["atr"])
+            
+            if direction == "LONG":
+                stop_price = entry_price - (1.5 * atr_val)
+                tp_price = entry_price + (2.5 * atr_val)
+                validator_stop = stop_price
+            else:
+                stop_price = entry_price + (1.5 * atr_val)
+                tp_price = entry_price - (2.5 * atr_val)
+                validator_stop = stop_price
+
+            cand = CandidateSignal(
+                symbole=s, direction=direction, source_type="repli",
+                entry_price=entry_price, stop_price=validator_stop, timestamp=row["time"]
             )
-            ctx = MarketContext(symbole=symbole, df=df, now_ms=maintenant_ms)
-            verdict = nexus_validate(candidate, ctx)
-
-            if verdict == "REJECT":
-                etat["rejets"] += 1
-                continue
-            if verdict == "WAIT":
-                etat["attentes"] += 1
-                continue
-
-            maintenant = datetime.datetime.now()
-            if symbole in derniers_signaux:
-                heures = (maintenant - derniers_signaux[symbole]).total_seconds() / 3600.0
-                if heures < (0.5 if is_vol else 1.0):
-                    continue
-
-            derniers_signaux[symbole] = maintenant
-            if envoyer_telegram(formater_message(verdict, eur)):
-                etat["alertes"] += 1
+            now_ms = time.time() * 1000
+            ctx = MarketContext(symbole=s, df=df, now_ms=now_ms)
+            
+            result = nexus_validate(cand, ctx)
+            
+            if isinstance(result, VerifiedSignal):
+                graphique_bytes = graphique_signal(df, s, direction)
+                
+                emoji = "🟢" if direction == "LONG" else "🔴"
+                msg = (
+                    f"{emoji} <b>SIGNAL {direction} - {s}</b>\n\n"
+                    f"💰 Entrée : <code>{entry_price:.4f}</code>\n"
+                    f"🛑 Stop Loss : <code>{stop_price:.4f}</code>\n"
+                    f"🎯 Take Profit : <code>{tp_price:.4f}</code>\n\n"
+                    f"📊 Probabilité : <b>{result.probability:.1%}</b>\n"
+                    f"📈 Régime : {result.regime}\n"
+                    f"📉 RSI : {result.rsi:.1f}\n"
+                    f"⏱️ Timeframe : {TIMEFRAME}"
+                )
+                
+                if telegram.envoyer_telegram_avec_image(msg, graphique_bytes):
+                    signaux_envoyes += 1
+                    deja_envoyes.add(cle_unique)
+                    dashboard.ajouter_log(f"✅ ALERTE ENVOYÉE : {s} ({direction}) à {entry_price:.4f}")
+                    
+                    dashboard.ajouter_signal({
+                        "heure": datetime.now().strftime("%H:%M"),
+                        "symbole": s,
+                        "direction": direction,
+                        "prix": f"{entry_price:.4f}",
+                        "probabilite": result.probability,
+                        "regime": result.regime,
+                    })
             else:
-                etat["erreurs"] += 1
-        except urllib.error.HTTPError as exc:
-            etat["erreurs"] += 1
-            if exc.code == 451:
-                print("⛔ Erreur 451 : Binance bloque cette adresse.")
-            elif exc.code in (418, 429):
-                print("⏳ Rate-limit Binance. Pause 60 s.")
-                time.sleep(60)
-            else:
-                print(f"⚠️ {symbole} : erreur HTTP {exc.code}")
-        except Exception as exc:
-            etat["erreurs"] += 1
-            print(f"⚠️ {symbole} : {type(exc).__name__} {exc}")
-        time.sleep(0.1)
+                dashboard.ajouter_log(f"❌ Signal {s} rejeté par Nexus ({result})")
+            
+            time.sleep(0.2)
+            
+        except Exception as e:
+            dashboard.ajouter_log(f"⚠️ Erreur sur {s}: {e}")
+            continue
+
+    dashboard.mettre_a_jour_marche(marche_data)
+    dashboard.mettre_a_jour_scan_status(f"Dernier scan terminé à {datetime.now().strftime('%H:%M:%S')} - En attente.", False)
+    return signaux_envoyes
 
 
-def attendre_prochaine_bougie() -> None:
-    maintenant = time.time()
-    prochaine = (maintenant // BOUGIE_SECONDES + 1) * BOUGIE_SECONDES + 5
-    time.sleep(max(1.0, prochaine - maintenant))
-
-
-def boucle_live() -> None:
-    print(f"📡 Nexus Sonar démarré (1 scan / bougie {TIMEFRAME} close).")
+def lancer_live():
+    dashboard.ajouter_log("🤖 Démarrage de Sonar 01...")
+    dashboard.ajouter_log(f"⏱️ Timeframe : {TIMEFRAME} - Scan toutes les 5 minutes.")
+    
+    deja_envoyes: Set[str] = set()
+    dernier_rapport = time.time()
+    
     while True:
         try:
-            scanner_une_fois()
-            etat["dernier_scan"] = datetime.datetime.now().strftime("%H:%M:%S")
-        except Exception as exc:
-            etat["erreurs"] += 1
-            print(f"⚠️ Erreur boucle scan : {type(exc).__name__} {exc}")
-        attendre_prochaine_bougie()
-
-
-def lancer_live() -> None:
-    Thread(target=boucle_live, daemon=True).start()
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
+            scanner_une_fois(deja_envoyes)
+            if len(deja_envoyes) > 1000: deja_envoyes.clear()
+            
+            if time.time() - dernier_rapport > 86400:
+                conseil = CONSEILLER.generer_conseil()
+                telegram.envoyer_telegram(f"📋 <b>RAPPORT QUOTIDIEN SONAR 01</b>\n\n{conseil}")
+                dashboard.ajouter_log("📋 Rapport quotidien envoyé sur Telegram.")
+                dernier_rapport = time.time()
+                
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            dashboard.ajouter_log(f"⚠️ Erreur critique : {e}")
+            time.sleep(60)
+            continue
+        time.sleep(300)

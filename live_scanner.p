@@ -11,14 +11,6 @@ import dashboard
 import telegram
 
 CONSEILLER = Conseiller()
-ETAT_SCAN = {
-    "dernier_scan": "Jamais",
-    "nb_cryptos": 0,
-    "valides": 0,
-    "wait": 0,
-    "rejetes": 0,
-    "erreurs": 0
-}
 
 def scanner_une_fois(deja_envoyes: Set[str]) -> int:
     try:
@@ -26,15 +18,9 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
     except Exception:
         symboles = SYMBOLES_DEFAUT
 
-    ETAT_SCAN["dernier_scan"] = datetime.now().strftime("%H:%M:%S")
-    ETAT_SCAN["nb_cryptos"] = len(symboles)
-    ETAT_SCAN["valides"] = 0
-    ETAT_SCAN["wait"] = 0
-    ETAT_SCAN["rejetes"] = 0
-    ETAT_SCAN["erreurs"] = 0
-    
-    print(f"{datetime.now().strftime('%H:%M:%S')} - scan de {len(symboles)} cryptos...")
+    dashboard.mettre_a_jour_scan_status(f"Scan démarré sur {len(symboles)} cryptos...", True)
     signaux_envoyes = 0
+    marche_data = []
 
     for s in symboles:
         try:
@@ -46,6 +32,15 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             idx = len(df) - 2
             row = df.iloc[idx]
             
+            # Mise à jour des données du marché pour le Dashboard
+            marche_data.append({
+                "symbole": s.replace("USDT", ""),
+                "prix": float(row["close"]),
+                "rsi": float(row["rsi"]),
+                "tendance": "Haussier" if row["close"] > row["ema200"] else "Baissier",
+                "variation": float(row["close"] / df.iloc[idx - 1]["close"] - 1) * 100
+            })
+
             direction = None
             if row["sig_long"]:
                 direction = "LONG"
@@ -59,6 +54,8 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             if cle_unique in deja_envoyes:
                 continue
 
+            dashboard.ajouter_log(f"🚀 Signal potentiel détecté sur {s} ({direction}) - Validation Nexus en cours...")
+            
             entry_price = float(row["close"])
             atr_val = float(row["atr"])
             
@@ -81,7 +78,6 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             result = nexus_validate(cand, ctx)
             
             if isinstance(result, VerifiedSignal):
-                ETAT_SCAN["valides"] += 1
                 graphique_bytes = graphique_signal(df, s, direction)
                 
                 emoji = "🟢" if direction == "LONG" else "🔴"
@@ -99,7 +95,7 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
                 if telegram.envoyer_telegram_avec_image(msg, graphique_bytes):
                     signaux_envoyes += 1
                     deja_envoyes.add(cle_unique)
-                    print(f"  🚀 Signal {direction} envoyé pour {s}")
+                    dashboard.ajouter_log(f"✅ ALERTE ENVOYÉE : {s} ({direction}) à {entry_price:.4f}")
                     
                     dashboard.ajouter_signal({
                         "heure": datetime.now().strftime("%H:%M"),
@@ -110,29 +106,23 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
                         "regime": result.regime,
                     })
             else:
-                if result == "WAIT":
-                    ETAT_SCAN["wait"] += 1
-                else:
-                    ETAT_SCAN["rejetes"] += 1
+                dashboard.ajouter_log(f"❌ Signal {s} rejeté par Nexus ({result})")
             
             time.sleep(0.2)
             
         except Exception as e:
-            print(f"  ⚠️ Erreur sur {s}: {e}")
-            ETAT_SCAN["erreurs"] += 1
+            dashboard.ajouter_log(f"⚠️ Erreur sur {s}: {e}")
             continue
 
-    stats = CONSEILLER.stats_globaux() if hasattr(CONSEILLER, 'stats_globaux') else CONSEILLER.stats_globales()
-    dashboard.mettre_a_jour_stats(stats, ETAT_SCAN)
+    dashboard.mettre_a_jour_marche(marche_data)
+    dashboard.mettre_a_jour_scan_status(f"Dernier scan terminé à {datetime.now().strftime('%H:%M:%S')} - En attente de la prochaine bougie.", False)
+    
     return signaux_envoyes
 
 
 def lancer_live():
-    print("=" * 60)
-    print("🤖 SONAR 01 — PLATEFORME PREMIUM")
-    print(f"📅 {datetime.now().strftime('%d/%m/%Y à %H:%M')}")
-    print(f"⏱️  Timeframe : {TIMEFRAME}")
-    print("=" * 60)
+    dashboard.ajouter_log("🤖 Démarrage de Sonar 01...")
+    dashboard.ajouter_log(f"⏱️ Timeframe : {TIMEFRAME} - Scan toutes les 5 minutes.")
     
     deja_envoyes: Set[str] = set()
     dernier_rapport = time.time()
@@ -147,14 +137,13 @@ def lancer_live():
             if time.time() - dernier_rapport > 86400:
                 conseil = CONSEILLER.generer_conseil()
                 telegram.envoyer_telegram(f"📋 <b>RAPPORT QUOTIDIEN SONAR 01</b>\n\n{conseil}")
+                dashboard.ajouter_log("📋 Rapport quotidien envoyé sur Telegram.")
                 dernier_rapport = time.time()
                 
         except KeyboardInterrupt:
-            print("\nArrêt demandé.")
             break
         except Exception as e:
-            print(f"⚠️ Erreur critique : {e}")
-            telegram.envoyer_telegram(f"⚠️ <b>Sonar 01</b> : Erreur, redémarrage dans 1 min.\n<code>{e}</code>")
+            dashboard.ajouter_log(f"⚠️ Erreur critique : {e}")
             time.sleep(60)
             continue
         
