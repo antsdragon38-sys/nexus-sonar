@@ -26,9 +26,7 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
 
     for s in symboles:
         try:
-            # AJOUT : On prévient le dashboard qu'on analyse cette crypto
             dashboard.mettre_a_jour_scan_status(f"Analyse de {s}...", True)
-            
             df = fetch_klines(s, interval=TIMEFRAME, limit=250)
             if df.empty or len(df) < 210:
                 continue
@@ -37,7 +35,6 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             idx = len(df) - 2
             row = df.iloc[idx]
             
-            # Mise à jour des données du marché pour le Dashboard
             marche_data.append({
                 "symbole": s.replace("USDT", ""),
                 "prix": float(row["close"]),
@@ -45,8 +42,6 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
                 "tendance": "Haussier" if row["close"] > row["ema200"] else "Baissier",
                 "variation": float(row["close"] / df.iloc[idx - 1]["close"] - 1) * 100
             })
-            
-            # AJOUT : On met à jour le tableau IMMÉDIATEMENT, crypto par crypto
             dashboard.mettre_a_jour_marche(marche_data)
 
             direction = None
@@ -87,7 +82,6 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             
             if isinstance(result, VerifiedSignal):
                 graphique_bytes = graphique_signal(df, s, direction)
-                
                 emoji = "🟢" if direction == "LONG" else "🔴"
                 msg = (
                     f"{emoji} <b>SIGNAL {direction} - {s}</b>\n\n"
@@ -96,15 +90,13 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
                     f"🎯 Take Profit : <code>{tp_price:.4f}</code>\n\n"
                     f"📊 Probabilité : <b>{result.probability:.1%}</b>\n"
                     f"📈 Régime : {result.regime}\n"
-                    f"📉 RSI : {result.rsi:.1f}\n"
-                    f"⏱️ Timeframe : {TIMEFRAME}"
+                    f"📉 RSI : {result.rsi:.1f}"
                 )
                 
                 if telegram.envoyer_telegram_avec_image(msg, graphique_bytes):
                     signaux_envoyes += 1
                     deja_envoyes.add(cle_unique)
-                    dashboard.ajouter_log(f"✅ ALERTE ENVOYÉE : {s} ({direction}) à {entry_price:.4f}")
-                    
+                    dashboard.ajouter_log(f"✅ ALERTE ENVOYÉE : {s} ({direction})")
                     dashboard.ajouter_signal({
                         "heure": datetime.now().strftime("%H:%M"),
                         "symbole": s,
@@ -118,14 +110,14 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             else:
                 dashboard.ajouter_log(f"❌ Signal {s} rejeté par Nexus ({result})")
             
-            time.sleep(0.1) # Petite pause pour ne pas surcharger Binance
+            time.sleep(0.1)
             
         except Exception as e:
             dashboard.ajouter_log(f"⚠️ Erreur sur {s}: {e}")
             continue
 
     dashboard.mettre_a_jour_scan_status(f"Scan terminé à {datetime.now().strftime('%H:%M:%S')} - En attente.", False)
-    dashboard.ajouter_log(f"✅ Scan terminé. {signaux_envoyes} signal(s) envoyé(s).")
+    dashboard.ajouter_log(f"✅ Scan terminé. {signaux_envoyes} signal(s).")
     return signaux_envoyes
 
 
@@ -139,14 +131,12 @@ def lancer_live():
     while True:
         try:
             scanner_une_fois(deja_envoyes)
-            
             if len(deja_envoyes) > 1000:
                 deja_envoyes.clear()
             
             if time.time() - dernier_rapport > 86400:
                 conseil = CONSEILLER.generer_conseil()
                 telegram.envoyer_telegram(f"📋 <b>RAPPORT QUOTIDIEN</b>\n\n{conseil}")
-                dashboard.ajouter_log("📋 Rapport quotidien envoyé.")
                 dernier_rapport = time.time()
                 
         except KeyboardInterrupt:
