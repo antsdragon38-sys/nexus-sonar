@@ -19,11 +19,16 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
         symboles = SYMBOLES_DEFAUT
 
     dashboard.mettre_a_jour_scan_status(f"Scan démarré sur {len(symboles)} cryptos...", True)
+    dashboard.ajouter_log(f"🔄 Début du scan sur {len(symboles)} paires...")
+    
     signaux_envoyes = 0
     marche_data = []
 
     for s in symboles:
         try:
+            # AJOUT : On prévient le dashboard qu'on analyse cette crypto
+            dashboard.mettre_a_jour_scan_status(f"Analyse de {s}...", True)
+            
             df = fetch_klines(s, interval=TIMEFRAME, limit=250)
             if df.empty or len(df) < 210:
                 continue
@@ -40,6 +45,9 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
                 "tendance": "Haussier" if row["close"] > row["ema200"] else "Baissier",
                 "variation": float(row["close"] / df.iloc[idx - 1]["close"] - 1) * 100
             })
+            
+            # AJOUT : On met à jour le tableau IMMÉDIATEMENT, crypto par crypto
+            dashboard.mettre_a_jour_marche(marche_data)
 
             direction = None
             if row["sig_long"]:
@@ -54,7 +62,7 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             if cle_unique in deja_envoyes:
                 continue
 
-            dashboard.ajouter_log(f"🚀 Signal potentiel détecté sur {s} ({direction}) - Validation Nexus en cours...")
+            dashboard.ajouter_log(f"🚀 Signal potentiel sur {s} ({direction}) - Validation...")
             
             entry_price = float(row["close"])
             atr_val = float(row["atr"])
@@ -104,23 +112,25 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
                         "prix": f"{entry_price:.4f}",
                         "probabilite": result.probability,
                         "regime": result.regime,
+                        "sl": stop_price,
+                        "tp": tp_price
                     })
             else:
                 dashboard.ajouter_log(f"❌ Signal {s} rejeté par Nexus ({result})")
             
-            time.sleep(0.2)
+            time.sleep(0.1) # Petite pause pour ne pas surcharger Binance
             
         except Exception as e:
             dashboard.ajouter_log(f"⚠️ Erreur sur {s}: {e}")
             continue
 
-    dashboard.mettre_a_jour_marche(marche_data)
-    dashboard.mettre_a_jour_scan_status(f"Dernier scan terminé à {datetime.now().strftime('%H:%M:%S')} - En attente.", False)
+    dashboard.mettre_a_jour_scan_status(f"Scan terminé à {datetime.now().strftime('%H:%M:%S')} - En attente.", False)
+    dashboard.ajouter_log(f"✅ Scan terminé. {signaux_envoyes} signal(s) envoyé(s).")
     return signaux_envoyes
 
 
 def lancer_live():
-    dashboard.ajouter_log("🤖 Démarrage de Sonar 01...")
+    dashboard.ajouter_log("🤖 Démarrage de Sonar 01 en mode H24...")
     dashboard.ajouter_log(f"⏱️ Timeframe : {TIMEFRAME} - Scan toutes les 5 minutes.")
     
     deja_envoyes: Set[str] = set()
@@ -129,12 +139,14 @@ def lancer_live():
     while True:
         try:
             scanner_une_fois(deja_envoyes)
-            if len(deja_envoyes) > 1000: deja_envoyes.clear()
+            
+            if len(deja_envoyes) > 1000:
+                deja_envoyes.clear()
             
             if time.time() - dernier_rapport > 86400:
                 conseil = CONSEILLER.generer_conseil()
-                telegram.envoyer_telegram(f"📋 <b>RAPPORT QUOTIDIEN SONAR 01</b>\n\n{conseil}")
-                dashboard.ajouter_log("📋 Rapport quotidien envoyé sur Telegram.")
+                telegram.envoyer_telegram(f"📋 <b>RAPPORT QUOTIDIEN</b>\n\n{conseil}")
+                dashboard.ajouter_log("📋 Rapport quotidien envoyé.")
                 dernier_rapport = time.time()
                 
         except KeyboardInterrupt:
@@ -143,4 +155,6 @@ def lancer_live():
             dashboard.ajouter_log(f"⚠️ Erreur critique : {e}")
             time.sleep(60)
             continue
+        
+        dashboard.ajouter_log("⏳ Attente de 5 minutes avant le prochain scan...")
         time.sleep(300)
