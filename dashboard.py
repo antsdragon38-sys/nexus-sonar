@@ -1,6 +1,5 @@
 from flask import Flask, render_template_string, jsonify
 from collections import deque
-import time
 from data_client import fetch_klines
 
 app = Flask(__name__)
@@ -11,7 +10,6 @@ ETAT = {
     "marche": [],
     "logs": deque(maxlen=50),
     "scan_status": "Initialisation...",
-    "scan_en_cours": False,
     "signaux_actifs": {} 
 }
 
@@ -26,16 +24,17 @@ DASHBOARD_HTML = """
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body { font-family: 'Segoe UI', sans-serif; background: #0a0a0f; color: #e0e0e0; padding: 20px; }
         .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; border-bottom: 1px solid #1f1f2e; padding-bottom: 15px; }
-        h1 { font-size: 24px; color: #00d97e; display: flex; align-items: center; gap: 10px; }
+        h1 { font-size: 24px; color: #00d97e; }
         .status-bar { font-size: 13px; color: #888; background: #12121a; padding: 10px 15px; border-radius: 8px; border-left: 4px solid #4d96ff; margin-bottom: 20px; }
         .main-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 20px; }
         .panel { background: #12121a; border: 1px solid #1f1f2e; border-radius: 12px; padding: 15px; }
         .panel-title { font-size: 15px; color: #fff; margin-bottom: 15px; border-bottom: 1px solid #1f1f2e; padding-bottom: 10px; }
         .table-market { width: 100%; border-collapse: collapse; font-size: 13px; }
         .table-market th { text-align: left; padding: 8px; color: #888; border-bottom: 1px solid #1f1f2e; }
-        .table-market td { padding: 10px 8px; border-bottom: 1px solid #0a0a0f; cursor: pointer; transition: background 0.2s; }
-        .table-market tr:hover td { background: #1a1a2e; }
+        .table-market td { padding: 10px 8px; border-bottom: 1px solid #0a0a0f; }
         .up { color: #00d97e; font-weight: bold; } .down { color: #ff3b30; font-weight: bold; } .neutral { color: #ffd93d; font-weight: bold; }
+        .btn-chart { background: #4d96ff; color: white; border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-weight: bold; }
+        .btn-chart:hover { background: #357abd; }
         .console { background: #000; border: 1px solid #333; border-radius: 8px; padding: 12px; height: 400px; overflow-y: auto; font-family: 'Courier New', monospace; font-size: 12px; color: #00d97e; }
         .console div { margin-bottom: 4px; line-height: 1.3; }
         .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.85); z-index: 1000; justify-content: center; align-items: center; backdrop-filter: blur(5px); }
@@ -53,14 +52,14 @@ DASHBOARD_HTML = """
     
     <div class="main-grid">
         <div class="panel">
-            <div class="panel-title">📊 Marché (Cliquez sur une ligne)</div>
+            <div class="panel-title">📊 Marché en direct</div>
             <table class="table-market">
-                <thead><tr><th>Paire</th><th>Prix</th><th>24h</th><th>Tendance</th><th>RSI</th></tr></thead>
+                <thead><tr><th>Paire</th><th>Prix</th><th>24h</th><th>Tendance</th><th>RSI</th><th>Action</th></tr></thead>
                 <tbody id="market-tbody"></tbody>
             </table>
         </div>
         <div class="panel">
-            <div class="panel-title">💻 Console</div>
+            <div class="panel-title">💻 Console d'activité</div>
             <div class="console" id="console"></div>
         </div>
     </div>
@@ -74,7 +73,6 @@ DASHBOARD_HTML = """
     </div>
 
     <script>
-        console.log("Script chargé !");
         let currentChart = null;
 
         async function fetchData() {
@@ -89,13 +87,13 @@ DASHBOARD_HTML = """
                         const varClass = m.variation > 0 ? 'up' : 'down';
                         const tendClass = m.tendance === 'Haussier' ? 'up' : 'down';
                         const rsiClass = m.rsi > 70 ? 'down' : (m.rsi < 30 ? 'up' : 'neutral');
-                        // On ajoute un console.log au clic pour voir si ça marche
-                        return `<tr onclick="testClick('${m.symbole}USDT')">
+                        return `<tr>
                             <td><b>${m.symbole}</b></td>
                             <td>${m.prix.toFixed(4)}</td>
                             <td class="${varClass}">${m.variation.toFixed(2)}%</td>
                             <td class="${tendClass}">${m.tendance}</td>
                             <td class="${rsiClass}">${m.rsi.toFixed(1)}</td>
+                            <td><button class="btn-chart" onclick="openChart('${m.symbole}USDT')">📈 Voir</button></td>
                         </tr>`;
                     }).join('');
                 }
@@ -104,14 +102,7 @@ DASHBOARD_HTML = """
                 if (data.logs) {
                     consoleDiv.innerHTML = data.logs.map(l => `<div>${l}</div>`).join('');
                 }
-            } catch (e) { console.error("Erreur fetch", e); }
-        }
-
-        // 1. Fonction de test pour voir si le clic est détecté
-        function testClick(symbol) {
-            console.log("Clic détecté sur " + symbol);
-            alert("Clic détecté sur " + symbol + " ! Regarde le terminal.");
-            openChart(symbol);
+            } catch (e) { console.error(e); }
         }
 
         async function openChart(symbol) {
@@ -128,9 +119,8 @@ DASHBOARD_HTML = """
                     return;
                 }
 
-                // 2. Vérification de la librairie
                 if (typeof LightweightCharts === 'undefined') {
-                    document.getElementById('chart-container').innerHTML = "Erreur : Librairie TradingView bloquée par le navigateur.";
+                    document.getElementById('chart-container').innerHTML = "⚠️ ERREUR : Votre navigateur bloque la librairie TradingView.";
                     return;
                 }
 
@@ -180,7 +170,6 @@ def index():
 @app.route("/api/etat")
 def api_etat():
     return jsonify({
-        "signaux": ETAT["signaux"][-10:],
         "marche": ETAT["marche"],
         "logs": list(ETAT["logs"]),
         "scan_status": ETAT["scan_status"]
@@ -217,9 +206,6 @@ def mettre_a_jour_marche(data: list):
 def ajouter_log(message: str):
     from datetime import datetime
     ETAT["logs"].append(f"[{datetime.now().strftime('%H:%M:%S')}] {message}")
-
-def mettre_a_jour_stats(stats: dict):
-    ETAT["stats"] = stats
 
 def ajouter_signal(signal: dict):
     ETAT["signaux"].append(signal)
