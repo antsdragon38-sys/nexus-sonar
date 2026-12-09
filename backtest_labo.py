@@ -1,16 +1,12 @@
 import time
+from itertools import product
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 
-from config import TIMEFRAME, WARMUP
-from data_client import (
-    ajouter_indicateurs,
-    fetch_fear_and_greed,
-    fetch_funding_history,
-    fetch_klines,
-)
+from config import STOP_ATR, TIMEFRAME, TP_ATR, WARMUP
+from data_client import ajouter_indicateurs, fetch_klines
 from validator import CandidateSignal, MarketContext, VerifiedSignal, nexus_validate
 
 
@@ -23,12 +19,21 @@ def charger_historique(symbole: str, jours: int, interval: str = TIMEFRAME) -> p
         if df.empty:
             break
         morceaux.append(df)
-        debut = float(df["ct"].iloc[-1]) + 1.0
+        nouveau_debut = float(df["ct"].iloc[-1]) + 1.0
+        if nouveau_debut <= debut:
+            break
+        debut = nouveau_debut
         time.sleep(0.15)
     if not morceaux:
         return pd.DataFrame()
     df = pd.concat(morceaux, ignore_index=True).drop_duplicates("time").reset_index(drop=True)
     return df[df["ct"] < fin].reset_index(drop=True)
+
+
+def _indices(df: pd.DataFrame, col: str) -> List[int]:
+    n = len(df)
+    arr = df[col].to_numpy(dtype=bool)
+    return [int(i) for i in np.flatnonzero(arr) if WARMUP <= i < n - 1]
 
 
 def simuler_positions(
@@ -38,17 +43,18 @@ def simuler_positions(
     frais: float,
     glissement: float,
     duree: int,
+    direction: str,
     use_nexus: bool = True,
+    rejection_stats: Optional[Dict[str, int]] = None,
+    stop_mult: float = STOP_ATR,
+    tp_mult: float = TP_ATR,
 ) -> List[Dict[str, Any]]:
-    o, h, l, c = (
-        df["open"].to_numpy(),
-        df["high"].to_numpy(),
-        df["low"].to_numpy(),
-        df["close"].to_numpy(),
-    )
-    ct_arr = df["ct"].to_numpy()
-    stops = df["stop"].to_numpy()
-    atrs = df["atr"].to_numpy() if "atr" in df.columns else np.full(len(df), np.nan)
+    if rejection_stats is None:
+        rejection_stats = {}
+    duree = max(1, int(duree))
+    o, h, l, c = (df[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close"))
+    ct_arr = df["ct"].to_numpy(dtype=float)
+    atrs = df["atr"].to_numpy(dtype=float)
     n = len(df)
     trades: List[Dict[str, Any]] = []
     libre_a = 0
@@ -57,52 +63,66 @@ def simuler_positions(
         if idx_i < libre_a or idx_i < WARMUP:
             continue
         e = idx_i + 1
-        if e >= n or np.isnan(stops[idx_i]):
+        if e >= n or np.isnan(atrs[idx_i]):
+            continue
+
+        signal_close = float(c[idx_i])
+        atr_val = float(atrs[idx_i])
+        dist_stop = stop_mult * atr_val
+        if dist_stop <= 0:
             continue
 
         if use_nexus:
+            validator_stop = signal_close + dist_stop if direction == "SHORT" else signal_close - dist_stop
             sub_df = df.iloc[: idx_i + 1]
+            symbole = str(df["symbole"].iloc[idx_i]) if "symbole" in df.columns else "ASSET"
             cand = CandidateSignal(
-                symbole=str(df.iloc[idx_i].get("symbole", "ASSET")),
-                direction="LONG",
-                source_type=type_,
-                entry_price=float(c[idx_i]),
-                stop_price=float(stops[idx_i]),
-                timestamp=df["time"].iloc[idx_i],
+                symbole=symbole, direction=direction, source_type=type_,
+                entry_price=signal_close, stop_price=validator_stop, timestamp=df["time"].iloc[idx_i],
             )
-            ctx = MarketContext(symbole=cand.symbole, df=sub_df, now_ms=float(ct_arr[idx_i]))
-            if not isinstance(nexus_validate(cand, ctx), VerifiedSignal):
+            ctx = MarketContext(symbole=symbole, df=sub_df, now_ms=float(ct_arr[idx_i]))
+            result = nexus_validate(cand, ctx)
+            if not isinstance(result, VerifiedSignal):
+                key = str(result)
+                rejection_stats[key] = rejection_stats.get(key, 0) + 1
                 continue
+            rejection_stats["VALIDATED"] = rejection_stats.get("VALIDATED", 0) + 1
 
-        entree = float(o[e]) * (1.0 + glissement)
-        if stops[idx_i] >= entree:
-            continue
-
-        atr_val = float(atrs[idx_i]) if not np.isnan(atrs[idx_i]) else 0.0
-        tp_price = entree + 3.5 * atr_val if atr_val > 0 else None
-
-        sortie, raison, j_sortie = None, "temps", None
         dernier = min(e + duree, n) - 1
-        for j in range(e, dernier + 1):
-            if l[j] <= stops[idx_i]:
-                sortie = min(float(stops[idx_i]), float(o[j])) * (1.0 - glissement)
-                raison, j_sortie = "stop", j
-                break
-            if tp_price is not None and float(h[j]) >= tp_price:
-                sortie = max(tp_price, float(o[j])) * (1.0 - glissement)
-                raison, j_sortie = "tp", j
-                break
-        if sortie is None:
-            sortie, j_sortie = float(c[dernier]) * (1.0 - glissement), dernier
+        sortie, raison, j_sortie = None, "temps", dernier
 
-        rendement = (sortie / entree) - 1.0 - 2.0 * frais
+        if direction == "SHORT":
+            entree = float(o[e]) * (1.0 - glissement)
+            stop_price = entree + dist_stop
+            tp_price = entree - tp_mult * atr_val
+            for j in range(e, dernier + 1):
+                if h[j] >= stop_price:
+                    sortie, raison, j_sortie = max(stop_price, o[j]) * (1.0 + glissement), "stop", j
+                    break
+                if l[j] <= tp_price:
+                    sortie, raison, j_sortie = min(tp_price, o[j]) * (1.0 + glissement), "tp", j
+                    break
+            if sortie is None:
+                sortie = float(c[dernier]) * (1.0 + glissement)
+            rendement = ((entree - sortie) / entree) - 2.0 * frais
+        else:
+            entree = float(o[e]) * (1.0 + glissement)
+            stop_price = entree - dist_stop
+            tp_price = entree + tp_mult * atr_val
+            for j in range(e, dernier + 1):
+                if l[j] <= stop_price:
+                    sortie, raison, j_sortie = min(stop_price, o[j]) * (1.0 - glissement), "stop", j
+                    break
+                if h[j] >= tp_price:
+                    sortie, raison, j_sortie = max(tp_price, o[j]) * (1.0 - glissement), "tp", j
+                    break
+            if sortie is None:
+                sortie = float(c[dernier]) * (1.0 - glissement)
+            rendement = (sortie / entree) - 1.0 - 2.0 * frais
+
         trades.append({
-            "date": df["time"].iloc[e],
-            "type": type_,
-            "entree": entree,
-            "sortie": sortie,
-            "raison": raison,
-            "rendement": rendement,
+            "date": df["time"].iloc[e], "type": type_, "direction": direction,
+            "entree": entree, "sortie": sortie, "raison": raison, "rendement": rendement,
         })
         libre_a = j_sortie + 1
 
@@ -113,138 +133,139 @@ def resume_stats(rend: List[float]) -> Optional[Dict[str, float]]:
     arr = np.array(rend, dtype=float)
     if arr.size == 0:
         return None
-    gains = arr[arr > 0].sum()
-    pertes = -arr[arr < 0].sum()
+    gains, pertes = arr[arr > 0].sum(), -arr[arr < 0].sum()
     cumul = np.cumsum(arr)
     dd = (cumul - np.maximum.accumulate(np.maximum(cumul, 0.0))).min()
-    t_stat = (
-        arr.mean() / (arr.std(ddof=1) / np.sqrt(len(arr)))
-        if len(arr) > 2 and arr.std() > 0
-        else 0.0
-    )
+    ecart = arr.std(ddof=1) if len(arr) > 2 else 0.0
+    t_stat = arr.mean() / (ecart / np.sqrt(len(arr))) if ecart > 0 else 0.0
     return {
-        "n": float(len(arr)),
-        "gagnants": float((arr > 0).mean() * 100.0),
-        "moyen": float(arr.mean() * 100.0),
-        "median": float(np.median(arr) * 100.0),
+        "n": float(len(arr)), "gagnants": float((arr > 0).mean() * 100.0),
+        "moyen": float(arr.mean() * 100.0), "median": float(np.median(arr) * 100.0),
         "total": float(arr.sum() * 100.0),
         "pf": float(gains / pertes) if pertes > 0 else float("inf"),
-        "dd": float(dd * 100.0),
-        "t": float(t_stat),
+        "dd": float(dd * 100.0), "t": float(t_stat),
     }
+
+
+def preparer_donnees(symboles: List[str], jours: int) -> Dict[str, pd.DataFrame]:
+    out: Dict[str, pd.DataFrame] = {}
+    for s in symboles:
+        try:
+            df = charger_historique(s, jours, interval=TIMEFRAME)
+            if len(df) < 250:
+                print(f"{s:<10} ignoré (historique trop court : {len(df)} bougies)")
+                continue
+            df = ajouter_indicateurs(df)
+            df["symbole"] = s
+            out[s] = df
+        except Exception as exc:
+            print(f"{s:<10} ignoré (erreur : {exc})")
+    return out
+
+
+def _ligne(label: str, r: Optional[Dict[str, float]]) -> None:
+    if r is None:
+        print(f"{label:<30} aucun trade")
+        return
+    print(
+        f"{label:<30} {int(r['n']):>5} trades | gagnants {r['gagnants']:>4.0f} % | "
+        f"moyen {r['moyen']:>+6.2f} % | PF {r['pf']:>4.2f} | DD {r['dd']:>+7.1f} % | t={r['t']:+.1f}"
+    )
+
+
+def _aleatoires(df: pd.DataFrame, n: int, rng: np.random.Generator) -> List[int]:
+    bas, haut = WARMUP, len(df) - 2
+    if haut <= bas or n <= 0:
+        return []
+    return sorted(int(i) for i in rng.integers(bas, haut, size=n))
 
 
 def run_backtest(jours: int, symboles: List[str], frais_pct: float, glis_pct: float, duree: int) -> None:
     frais, glis = frais_pct / 100.0, glis_pct / 100.0
-    tous_nexus, tous_brut, base_tous = [], [], []
+    rng = np.random.default_rng(42)
+    tous_nexus: List[Dict[str, Any]] = []
+    tous_brut: List[Dict[str, Any]] = []
+    tous_hasard: List[Dict[str, Any]] = []
+    rejets: Dict[str, int] = {}
 
-    for s in symboles:
-        df = charger_historique(s, jours, interval=TIMEFRAME)
-        if len(df) < 200:
-            print(f"{s}: pas assez de données, ignoré")
-            continue
-        df = ajouter_indicateurs(df)
-        df["symbole"] = s
-        n = len(df)
-        sig_v = df["sig_volume"].to_numpy()
-        sig_t = df["sig_tendance"].to_numpy()
-        idx = [i for i in range(WARMUP, n - 1) if sig_v[i] or sig_t[i]]
-        types = ["volume" if sig_v[i] else "tendance" for i in idx]
-        base = list(range(WARMUP, n - 1, 8))
-
-        t_nx = simuler_positions(df, idx, types, frais, glis, duree, use_nexus=True)
-        t_br = simuler_positions(df, idx, types, frais, glis, duree, use_nexus=False)
-        t_ba = simuler_positions(df, base, ["hasard"] * len(base), frais, glis, duree, use_nexus=False)
-        for item in t_nx:
-            item["symbole"] = s
-        tous_nexus.extend(t_nx)
-        tous_brut.extend(t_br)
-        base_tous.extend(t_ba)
-        print(f"{s:<10} {len(df)} bougies | Nexus: {len(t_nx)} trades (brut: {len(t_br)})")
-
-    if not tous_nexus:
-        print("Aucun trade validé par Nexus sur cette période.")
+    donnees = preparer_donnees(symboles, jours)
+    if not donnees:
+        print("Aucune donnée téléchargée : vérifie la connexion internet puis relance.")
         return
 
-    def ligne(label: str, r: Optional[Dict[str, float]]) -> None:
-        if r is None:
-            print(f"{label:<26} aucun trade")
-            return
-        print(
-            f"{label:<26} {int(r['n']):>5} trades | gagnants {r['gagnants']:>4.0f} % | "
-            f"moyen {r['moyen']:>+6.2f} % | PF {r['pf']:>4.2f} | DD {r['dd']:>+7.1f} % | t={r['t']:+.1f}"
-        )
+    for s, df in donnees.items():
+        idx_long, idx_short = _indices(df, "sig_long"), _indices(df, "sig_short")
+        stats: Dict[str, int] = {}
+        
+        # MODIFICATION MEAN-REVERSION : on force une durée courte (max 12 bougies)
+        duree_mr = min(duree, 12)
+        
+        nx_l = simuler_positions(df, idx_long, ["long"] * len(idx_long), frais, glis, duree_mr, "LONG", True, stats)
+        br_l = simuler_positions(df, idx_long, ["long"] * len(idx_long), frais, glis, duree_mr, "LONG", False)
+        nx_s = simuler_positions(df, idx_short, ["short"] * len(idx_short), frais, glis, duree_mr, "SHORT", True, stats)
+        br_s = simuler_positions(df, idx_short, ["short"] * len(idx_short), frais, glis, duree_mr, "SHORT", False)
 
-    print(f"\n===== BACKTEST NEXUS SONAR ({jours}j, {TIMEFRAME}, frais {frais_pct}% + glis {glis_pct}%) =====")
-    ligne("Validés Nexus", resume_stats([x["rendement"] for x in tous_nexus]))
-    ligne("Signaux bruts (sans Nexus)", resume_stats([x["rendement"] for x in tous_brut]))
-    ligne("Entrées au hasard", resume_stats([x["rendement"] for x in base_tous]))
+        n_h = max(10, 3 * (len(idx_long) + len(idx_short)))
+        h_l = _aleatoires(df, n_h // 2, rng)
+        h_s = _aleatoires(df, n_h // 2, rng)
+        ha_l = simuler_positions(df, h_l, ["hasard"] * len(h_l), frais, glis, duree_mr, "LONG", False)
+        ha_s = simuler_positions(df, h_s, ["hasard"] * len(h_s), frais, glis, duree_mr, "SHORT", False)
+
+        for item in nx_l + nx_s:
+            item["symbole"] = s
+        tous_nexus.extend(nx_l + nx_s)
+        tous_brut.extend(br_l + br_s)
+        tous_hasard.extend(ha_l + ha_s)
+        for k, v in stats.items():
+            rejets[k] = rejets.get(k, 0) + v
+        print(f"{s:<10} {len(df)} bougies | Nexus : {len(nx_l + nx_s)} trades (brut : {len(br_l + br_s)}) | {stats}")
+
+    print(f"\n===== BACKTEST NEXUS SONAR - MEAN REVERSION ({jours} j, {TIMEFRAME}) =====")
+    _ligne("Validés Nexus", resume_stats([x["rendement"] for x in tous_nexus]))
+    _ligne("Signaux bruts (sans Nexus)", resume_stats([x["rendement"] for x in tous_brut]))
+    _ligne("Entrées au hasard (témoin)", resume_stats([x["rendement"] for x in tous_hasard]))
+    print(f"Décisions du validateur : {rejets}")
+
+    if not tous_nexus:
+        print("\nAucun trade validé par Nexus sur cette période.")
+        return
+
+    dates = sorted(x["date"] for x in tous_nexus)
+    coupe = dates[int(len(dates) * 0.7)]
+    avant = [x["rendement"] for x in tous_nexus if x["date"] < coupe]
+    apres = [x["rendement"] for x in tous_nexus if x["date"] >= coupe]
+    print("\n--- Même résultat sur deux périodes (70 % puis 30 %) ---")
+    _ligne("Première partie", resume_stats(avant))
+    _ligne("Dernière partie (contrôle)", resume_stats(apres))
+
     pd.DataFrame(tous_nexus).to_csv("trades_nexus_backtest.csv", index=False)
     print("\nExport : trades_nexus_backtest.csv")
 
 
-EXPERIENCES_LABO = {
-    "Funding <= -0,01%": lambda d: d["funding"] <= -0.0001,
-    "Funding >= +0,05%": lambda d: d["funding"] >= 0.0005,
-    "Fear & Greed <= 20": lambda d: d["fng"] <= 20,
-    "Fear & Greed >= 80": lambda d: d["fng"] >= 80,
-    "Chute 24h <= -8%": lambda d: d["chute24"] <= -0.08,
-}
-
-
 def run_labo(jours: int, symboles: List[str], frais_pct: float, glis_pct: float) -> None:
     frais, glis = frais_pct / 100.0, glis_pct / 100.0
-    fng_df = None
-    try:
-        fng_df = fetch_fear_and_greed()
-    except Exception as exc:
-        print(f"Fear & Greed indisponible : {exc}")
-
-    datasets: List[pd.DataFrame] = []
-    for s in symboles:
-        df = charger_historique(s, jours, interval="1h")
-        if len(df) < 500:
-            continue
-        try:
-            f_df = fetch_funding_history(s, jours)
-        except Exception:
-            f_df = None
-        prep = ajouter_indicateurs(df, funding_df=f_df, fng_df=fng_df)
-        prep["symbole"] = s
-        datasets.append(prep)
-        print(f"{s:<10} {len(prep)} bougies 1h chargées")
-
-    if not datasets:
-        print("Aucune donnée chargée pour le labo.")
+    donnees = preparer_donnees(symboles, jours)
+    if not donnees:
+        print("Aucune donnée disponible : le labo ne peut pas tourner.")
         return
 
-    t0 = min(d["time"].iloc[0] for d in datasets)
-    t1 = max(d["time"].iloc[-1] for d in datasets)
-    coupure = t0 + (t1 - t0) / 2
+    lignes = []
+    for stop_m, tp_m, duree in product([1.0, 1.5, 2.0], [1.5, 2.5, 4.0], [8, 16, 32]):
+        rend: List[float] = []
+        for df in donnees.values():
+            for direction, col in (("LONG", "sig_long"), ("SHORT", "sig_short")):
+                idx = _indices(df, col)
+                trades = simuler_positions(
+                    df, idx, [direction.lower()] * len(idx), frais, glis, duree, direction,
+                    use_nexus=False, stop_mult=stop_m, tp_mult=tp_m,
+                )
+                rend.extend(t["rendement"] for t in trades)
+        r = resume_stats(rend)
+        if r:
+            lignes.append((stop_m, tp_m, duree, r))
 
-    for horizon in (24, 72):
-        print(f"\n===== LABO HORIZON {horizon}h (filtre Nexus actif) =====")
-        for nom, fn in EXPERIENCES_LABO.items():
-            trades_all: List[Dict[str, Any]] = []
-            for d in datasets:
-                masque = np.asarray(fn(d).fillna(False))
-                indices = list(np.flatnonzero(masque))
-                trades_all.extend(simuler_positions(d, indices, ["labo"] * len(indices), frais, glis, horizon, use_nexus=True))
-
-            if not trades_all:
-                print(f"{nom:<26} 0 trade validé")
-                continue
-            tdf = pd.DataFrame(trades_all)
-            par_jour = tdf.groupby(tdf["date"].dt.date)["rendement"].mean()
-            t_stat = (
-                par_jour.mean() / (par_jour.std(ddof=1) / np.sqrt(len(par_jour)))
-                if len(par_jour) > 2 and par_jour.std() > 0
-                else 0.0
-            )
-            h1 = tdf.loc[tdf["date"] < coupure, "rendement"].mean() * 100.0
-            h2 = tdf.loc[tdf["date"] >= coupure, "rendement"].mean() * 100.0
-            print(
-                f"{nom:<26} {len(tdf):>4} trades / {len(par_jour):>3}j | "
-                f"moy {tdf['rendement'].mean() * 100:>+6.2f}% | t={t_stat:>+5.1f} | "
-                f"moitiés {h1:>+6.2f}% / {h2:>+6.2f}%"
-            )
+    lignes.sort(key=lambda x: x[3]["moyen"], reverse=True)
+    print(f"\n===== LABO ({jours} j, {TIMEFRAME}) : réglages classés par rendement moyen =====")
+    for stop_m, tp_m, duree, r in lignes:
+        _ligne(f"stop {stop_m}xATR / tp {tp_m}xATR / {duree}b", r)
+    print("\nAttention : le meilleur réglage d'un test peut n'être que de la chance (surapprentissage).")

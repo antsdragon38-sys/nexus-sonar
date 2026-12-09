@@ -5,12 +5,7 @@ import numpy as np
 import pandas as pd
 
 from config import (
-    AGE_MAX_SECONDES,
-    ATR_MIN_PCT,
-    CONFIDENCE_MIN,
-    MAX_ATR_PCT_RISK,
-    MAX_STOP_DIST_PCT,
-    WARMUP,
+    AGE_MAX_SECONDES, ATR_MIN_PCT, CONFIDENCE_MIN, MAX_ATR_PCT_RISK, MAX_STOP_DIST_PCT, WARMUP,
 )
 
 
@@ -55,6 +50,7 @@ class VolumeFlowInfo:
 @dataclass
 class TrendInfo:
     is_bullish: bool
+    is_bearish: bool
     strength: float
     rsi: float
     macd_diff: float
@@ -100,18 +96,14 @@ def verify_data_integrity(market: MarketContext) -> DataIntegrityReport:
     df = market.df
     if df is None or df.empty or len(df) < WARMUP:
         return DataIntegrityReport(False, "Historique insuffisant")
-
     last = df.iloc[-1]
     if market.now_ms - float(last["ct"]) > AGE_MAX_SECONDES * 1000:
         return DataIntegrityReport(False, "Bougie trop ancienne / périmée")
-
     cols = ["open", "high", "low", "close", "volume", "atr", "stop"]
     if df[cols].tail(5).isna().any().any():
-        return DataIntegrityReport(False, "Valeurs manquantes (NaN) sur indicateurs clés")
-
+        return DataIntegrityReport(False, "Valeurs manquantes (NaN)")
     if (df["close"].tail(20) <= 0).any() or (df["high"].tail(5) < df["low"].tail(5)).any():
-        return DataIntegrityReport(False, "Prix ou bornes high/low incohérentes")
-
+        return DataIntegrityReport(False, "Prix ou bornes incohérentes")
     return DataIntegrityReport(True, "OK")
 
 
@@ -119,7 +111,6 @@ def detect_market_regime(market: MarketContext) -> RegimeInfo:
     last = market.df.iloc[-1]
     atr_pct = float(last.get("atr_pct", 0.0) or 0.0)
     ema_spread_pct = ((float(last["ema9"]) - float(last["ema50"])) / float(last["close"])) * 100.0
-
     if abs(ema_spread_pct) >= 1.5 and atr_pct >= ATR_MIN_PCT:
         return RegimeInfo("TREND_BULL" if ema_spread_pct > 0 else "TREND_BEAR", atr_pct)
     if atr_pct >= 2.5:
@@ -129,92 +120,80 @@ def detect_market_regime(market: MarketContext) -> RegimeInfo:
     return RegimeInfo("CHOP", atr_pct)
 
 
-def analyze_volume_flow(market: MarketContext) -> VolumeFlowInfo:
+def analyze_volume_flow(market: MarketContext, direction: str) -> VolumeFlowInfo:
     last = market.df.iloc[-1]
     vol_ratio = float(last.get("vol_ratio", 1.0) or 1.0)
     if np.isnan(vol_ratio):
         vol_ratio = 1.0
     buy_pressure = float(last.get("buy_pressure", 0.5) or 0.5)
-    is_healthy = (vol_ratio >= 1.2) and (buy_pressure >= 0.48)
+    if direction == "LONG":
+        is_healthy = (vol_ratio >= 1.2) and (buy_pressure >= 0.48)
+    else:
+        is_healthy = (vol_ratio >= 1.2) and (buy_pressure <= 0.52)
     return VolumeFlowInfo(vol_ratio=vol_ratio, buy_pressure=buy_pressure, is_healthy=is_healthy)
 
 
 def analyze_market_trend(market: MarketContext) -> TrendInfo:
     last = market.df.iloc[-1]
-    ema9 = float(last["ema9"])
-    ema21 = float(last["ema21"])
-    ema50 = float(last["ema50"])
+    ema9, ema21, ema50 = float(last["ema9"]), float(last["ema21"]), float(last["ema50"])
     rsi = float(last.get("rsi", 50.0) or 50.0)
     macd_diff = float(last["macd"] - last["signal"])
-
     is_bullish = (ema9 > ema21) and (ema21 >= ema50 * 0.995) and (rsi >= 48.0)
-    strength = np.clip(
-        0.5
-        + 0.15 * np.sign(ema9 - ema21)
-        + 0.15 * np.sign(macd_diff)
-        + ((rsi - 50.0) / 100.0),
-        0.0,
-        1.0,
-    )
-    return TrendInfo(is_bullish=bool(is_bullish), strength=float(strength), rsi=rsi, macd_diff=macd_diff)
+    is_bearish = (ema9 < ema21) and (ema21 <= ema50 * 1.005) and (rsi <= 52.0)
+    strength = np.clip(0.5 + 0.15 * np.sign(ema9 - ema21) + 0.15 * np.sign(macd_diff) + ((rsi - 50.0) / 100.0), 0.0, 1.0)
+    return TrendInfo(is_bullish=bool(is_bullish), is_bearish=bool(is_bearish), strength=float(strength), rsi=rsi, macd_diff=macd_diff)
 
 
-def detect_false_breakouts(market: MarketContext) -> FalseBreakoutInfo:
+def detect_false_breakouts(market: MarketContext, direction: str) -> FalseBreakoutInfo:
     df = market.df
     last = df.iloc[-1]
-    prev_high_20 = float(df["high"].iloc[-21:-1].max()) if len(df) >= 21 else float(last["high"])
+    if direction == "LONG":
+        prev_high_20 = float(df["high"].iloc[-21:-1].max()) if len(df) >= 21 else float(last["high"])
+        candle_range = max(float(last["high"] - last["low"]), 1e-9)
+        upper_wick_ratio = float(last["high"] - max(float(last["open"]), float(last["close"]))) / candle_range
+        broke_above_closed_below = (float(last["high"]) > prev_high_20) and (float(last["close"]) < prev_high_20)
+        if broke_above_closed_below and upper_wick_ratio > 0.45:
+            return FalseBreakoutInfo(True, 0.22)
+        if upper_wick_ratio > 0.60 and float(last["close"]) < float(last["open"]):
+            return FalseBreakoutInfo(True, 0.12)
+    else:
+        prev_low_20 = float(df["low"].iloc[-21:-1].min()) if len(df) >= 21 else float(last["low"])
+        candle_range = max(float(last["high"] - last["low"]), 1e-9)
+        lower_wick_ratio = float(min(float(last["open"]), float(last["close"])) - float(last["low"])) / candle_range
+        broke_below_closed_above = (float(last["low"]) < prev_low_20) and (float(last["close"]) > prev_low_20)
+        if broke_below_closed_above and lower_wick_ratio > 0.45:
+            return FalseBreakoutInfo(True, 0.22)
+        if lower_wick_ratio > 0.60 and float(last["close"]) > float(last["open"]):
+            return FalseBreakoutInfo(True, 0.12)
+    return FalseBreakoutInfo(False, 0.0)
 
-    candle_range = max(float(last["high"] - last["low"]), 1e-9)
-    upper_wick_ratio = float(last["high"] - max(float(last["open"]), float(last["close"]))) / candle_range
-    broke_above_closed_below = (float(last["high"]) > prev_high_20) and (float(last["close"]) < prev_high_20)
 
-    if broke_above_closed_below and upper_wick_ratio > 0.45:
-        return FalseBreakoutInfo(has_false_breakout=True, penalty=0.22)
-    if upper_wick_ratio > 0.60 and float(last["close"]) < float(last["open"]):
-        return FalseBreakoutInfo(has_false_breakout=True, penalty=0.12)
-    return FalseBreakoutInfo(has_false_breakout=False, penalty=0.0)
-
-
-def ensemble_prediction(
-    market: MarketContext,
-    regime: RegimeInfo,
-    volume: VolumeFlowInfo,
-    trend: TrendInfo,
-    pattern: FalseBreakoutInfo,
-) -> float:
+def ensemble_prediction(market, regime, volume, trend, pattern, direction) -> float:
     last = market.df.iloc[-1]
-
-    score_trend = trend.strength if trend.is_bullish else max(0.15, trend.strength * 0.5)
-    score_vol = np.clip(0.35 + 0.12 * min(volume.vol_ratio, 5.0) + 0.25 * (volume.buy_pressure - 0.5), 0.0, 1.0)
-
-    score_regime = {
-        "TREND_BULL": 0.78,
-        "HIGH_VOL_EXPANSION": 0.62,
-        "CHOP": 0.45,
-        "RANGE_LOW_VOL": 0.25,
-        "TREND_BEAR": 0.15,
-    }.get(regime.name, 0.50)
-
+    if direction == "LONG":
+        score_trend = trend.strength if trend.is_bullish else max(0.15, trend.strength * 0.5)
+        score_regime = {"TREND_BULL": 0.78, "HIGH_VOL_EXPANSION": 0.62, "CHOP": 0.45, "RANGE_LOW_VOL": 0.25, "TREND_BEAR": 0.15}.get(regime.name, 0.50)
+    else:
+        inverted_strength = 1.0 - trend.strength
+        score_trend = inverted_strength if trend.is_bearish else max(0.15, inverted_strength * 0.5)
+        score_regime = {"TREND_BEAR": 0.78, "HIGH_VOL_EXPANSION": 0.62, "CHOP": 0.45, "RANGE_LOW_VOL": 0.25, "TREND_BULL": 0.15}.get(regime.name, 0.50)
+    score_vol = np.clip(0.35 + 0.12 * min(volume.vol_ratio, 5.0) + 0.25 * abs(volume.buy_pressure - 0.5), 0.0, 1.0)
     funding = last.get("funding", market.funding_rate)
     if funding is not None and not pd.isna(funding):
         if float(funding) <= -0.0001:
-            score_regime += 0.08
+            score_regime += 0.08 if direction == "LONG" else -0.08
         elif float(funding) >= 0.0005:
-            score_regime -= 0.08
-
+            score_regime -= 0.08 if direction == "LONG" else -0.08
     fng = last.get("fng", market.fng_value)
     if fng is not None and not pd.isna(fng):
         if float(fng) <= 20:
             score_regime -= 0.08
         elif float(fng) >= 85:
             score_regime -= 0.08
-
     chute24 = last.get("chute24", np.nan)
     if chute24 is not None and not pd.isna(chute24) and float(chute24) <= -0.05:
         score_regime -= 0.12
-
     score_regime = float(np.clip(score_regime, 0.05, 0.95))
-
     raw_prob = (0.40 * score_trend) + (0.35 * score_vol) + (0.25 * score_regime) - pattern.penalty
     return float(np.clip(raw_prob, 0.01, 0.99))
 
@@ -223,92 +202,51 @@ def calibrate_probabilities(raw_prob: float) -> CalibratedPrediction:
     logit = np.log(raw_prob / (1.0 - raw_prob))
     calibrated = 1.0 / (1.0 + np.exp(-0.85 * logit))
     calibrated = float(np.clip(calibrated, 0.01, 0.99))
-    insufficient = calibrated < CONFIDENCE_MIN
-    return CalibratedPrediction(
-        raw_prob=raw_prob,
-        calibrated_prob=calibrated,
-        confidence_is_insufficient=insufficient,
-        metadata={"threshold": CONFIDENCE_MIN},
-    )
+    return CalibratedPrediction(raw_prob=raw_prob, calibrated_prob=calibrated, confidence_is_insufficient=(calibrated < CONFIDENCE_MIN), metadata={"threshold": CONFIDENCE_MIN})
 
 
-def evaluate_execution_risk(
-    signal: CandidateSignal,
-    market: MarketContext,
-    calibrated: CalibratedPrediction,
-) -> ExecutionRiskReport:
+def evaluate_execution_risk(signal, market, calibrated) -> ExecutionRiskReport:
     last = market.df.iloc[-1]
     atr_pct = float(last.get("atr_pct", 0.0) or 0.0)
-    entry = float(signal.entry_price)
-    stop = float(signal.stop_price)
-
-    if entry <= 0 or stop <= 0 or stop >= entry:
-        return ExecutionRiskReport(False, 0.0, atr_pct, "Stop-loss invalide ou >= prix d'entrée")
-
-    stop_dist_pct = ((entry - stop) / entry) * 100.0
+    entry, stop = float(signal.entry_price), float(signal.stop_price)
+    if entry <= 0 or stop <= 0:
+        return ExecutionRiskReport(False, 0.0, atr_pct, "Prix invalides")
+    if signal.direction == "LONG":
+        if stop >= entry:
+            return ExecutionRiskReport(False, 0.0, atr_pct, "Stop >= entrée (LONG invalide)")
+        stop_dist_pct = ((entry - stop) / entry) * 100.0
+    else:
+        if stop <= entry:
+            return ExecutionRiskReport(False, 0.0, atr_pct, "Stop <= entrée (SHORT invalide)")
+        stop_dist_pct = ((stop - entry) / entry) * 100.0
     if atr_pct > MAX_ATR_PCT_RISK:
         return ExecutionRiskReport(False, stop_dist_pct, atr_pct, f"Volatilité excessive ({atr_pct:.2f}%)")
     if stop_dist_pct > MAX_STOP_DIST_PCT:
         return ExecutionRiskReport(False, stop_dist_pct, atr_pct, f"Stop trop éloigné ({stop_dist_pct:.2f}%)")
-
     return ExecutionRiskReport(True, stop_dist_pct, atr_pct, "OK")
 
 
-def generate_verified_signal(
-    signal: CandidateSignal,
-    market: MarketContext,
-    regime: RegimeInfo,
-    volume: VolumeFlowInfo,
-    trend: TrendInfo,
-    calibrated: CalibratedPrediction,
-    risk: ExecutionRiskReport,
-) -> VerifiedSignal:
+def generate_verified_signal(signal, market, regime, volume, trend, calibrated, risk) -> VerifiedSignal:
     return VerifiedSignal(
-        symbole=signal.symbole,
-        direction=signal.direction,
-        source_type=signal.source_type,
-        entry_price=signal.entry_price,
-        stop_price=signal.stop_price,
-        probability=calibrated.calibrated_prob,
-        regime=regime.name,
-        vol_ratio=volume.vol_ratio,
-        rsi=trend.rsi,
-        timestamp=signal.timestamp,
+        symbole=signal.symbole, direction=signal.direction, source_type=signal.source_type,
+        entry_price=signal.entry_price, stop_price=signal.stop_price,
+        probability=calibrated.calibrated_prob, regime=regime.name,
+        vol_ratio=volume.vol_ratio, rsi=trend.rsi, timestamp=signal.timestamp,
     )
 
 
 def nexus_validate(signal: CandidateSignal, market: MarketContext) -> Any:
-    data = verify_data_integrity(market)
-    if not data.is_reliable:
+    if not verify_data_integrity(market).is_reliable:
         return "REJECT"
-
     regime = detect_market_regime(market)
-    volume = analyze_volume_flow(market)
+    volume = analyze_volume_flow(market, signal.direction)
     trend = analyze_market_trend(market)
-    pattern = detect_false_breakouts(market)
-
-    raw_probabilities = ensemble_prediction(
-        market=market,
-        regime=regime,
-        volume=volume,
-        trend=trend,
-        pattern=pattern,
-    )
+    pattern = detect_false_breakouts(market, signal.direction)
+    raw_probabilities = ensemble_prediction(market, regime, volume, trend, pattern, signal.direction)
     calibrated = calibrate_probabilities(raw_probabilities)
-
     risk = evaluate_execution_risk(signal, market, calibrated)
     if not risk.is_acceptable:
         return "REJECT"
-
     if calibrated.confidence_is_insufficient:
         return "WAIT"
-
-    return generate_verified_signal(
-        signal=signal,
-        market=market,
-        regime=regime,
-        volume=volume,
-        trend=trend,
-        calibrated=calibrated,
-        risk=risk,
-    )
+    return generate_verified_signal(signal, market, regime, volume, trend, calibrated, risk)
