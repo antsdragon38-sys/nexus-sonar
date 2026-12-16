@@ -1,10 +1,8 @@
 """Génère des graphiques matplotlib pour les alertes Telegram."""
 import io
-from typing import Dict
 import matplotlib
 matplotlib.use("Agg")  # Mode sans interface graphique
 import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
 import pandas as pd
 import numpy as np
 

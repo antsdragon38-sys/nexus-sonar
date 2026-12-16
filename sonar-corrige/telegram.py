@@ -1,8 +1,18 @@
+import io
+import urllib.error
 import urllib.parse
 import urllib.request
-import json
-import io
 from config import TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
+
+
+def _detail(e: Exception) -> str:
+    """Message d'erreur lisible, avec la réponse de Telegram s'il y en a une."""
+    if isinstance(e, urllib.error.HTTPError):
+        try:
+            return f"{e} - {e.read()[:200].decode('utf-8', 'replace')}"
+        except Exception:
+            pass
+    return str(e)
 
 
 def envoyer_telegram(message: str) -> bool:
@@ -17,7 +27,7 @@ def envoyer_telegram(message: str) -> bool:
         with urllib.request.urlopen(req, timeout=10):
             return True
     except Exception as e:
-        print(f"⚠️ Telegram échoué: {e}")
+        print(f"⚠️ Telegram échoué: {_detail(e)}")
         return False
 
 
@@ -67,5 +77,5 @@ def envoyer_telegram_avec_image(message: str, image_buffer: io.BytesIO) -> bool:
         with urllib.request.urlopen(req, timeout=30):
             return True
     except Exception as e:
-        print(f"⚠️ Telegram image échouée: {e}")
+        print(f"⚠️ Telegram image échouée: {_detail(e)}")
         return False

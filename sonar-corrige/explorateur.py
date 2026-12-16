@@ -4,7 +4,6 @@ et ne retient que celles qui gagnent AUSSI sur une période de contrôle jamais 
 Lancement : python main.py --mode explorer --jours 365
 """
 import csv
-from itertools import product
 from typing import Any, Callable, Dict, List, Tuple
 
 import numpy as np
@@ -19,11 +18,11 @@ SORTIES = [(1.0, 1.5), (1.5, 2.5), (2.0, 2.0)]  # (stop, objectif) en multiples 
 
 
 # ---------- les stratégies : chacune renvoie (signaux_long, signaux_short) ----------
-def _donchian(df):
+def _signaux_live(df):
     return df["sig_long"].to_numpy(bool), df["sig_short"].to_numpy(bool)
 
 
-def _donchian_inverse(df):
+def _signaux_live_inverse(df):
     return df["sig_short"].to_numpy(bool), df["sig_long"].to_numpy(bool)
 
 
@@ -51,8 +50,8 @@ def _croisement_ema(df):
 
 
 STRATEGIES: Dict[str, Callable] = {
-    "cassure": _donchian,
-    "cassure_inverse": _donchian_inverse,
+    "bollinger_rsi": _signaux_live,
+    "bollinger_rsi_inverse": _signaux_live_inverse,
     "rsi_extreme": _rsi_extreme,
     "bollinger": _bollinger,
     "repli_tendance": _repli_tendance,

@@ -197,8 +197,7 @@ def run_backtest(jours: int, symboles: List[str], frais_pct: float, glis_pct: fl
         idx_long, idx_short = _indices(df, "sig_long"), _indices(df, "sig_short")
         stats: Dict[str, int] = {}
         
-        # MODIFICATION MEAN-REVERSION : on force une durée courte (max 12 bougies)
-        duree_mr = min(duree, 12)
+        duree_mr = duree
         
         nx_l = simuler_positions(df, idx_long, ["long"] * len(idx_long), frais, glis, duree_mr, "LONG", True, stats)
         br_l = simuler_positions(df, idx_long, ["long"] * len(idx_long), frais, glis, duree_mr, "LONG", False)

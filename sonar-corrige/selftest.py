@@ -49,7 +49,6 @@ def lancer_test() -> None:
 
     print("\n--- Scanner Live ---")
     live_scanner.get_symboles = lambda: ["AAAUSDT"]
-    live_scanner.taux_eur = lambda: 1.08
     live_scanner.fetch_klines = lambda s, interval="4h", limit=250, start=None, end=None: faux_marche(250, 3, time.time() * 1000 - 5000)
     live_scanner.telegram.envoyer_telegram_avec_image = lambda msg, img: True
     live_scanner.scanner_une_fois(set())

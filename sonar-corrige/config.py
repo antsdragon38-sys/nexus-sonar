@@ -6,7 +6,7 @@ try:
 except Exception:
     FUSEAU = None
 
-# Timeframe : 4h (validé par l'explorateur — seule la 4h est rentable)
+# Timeframe des bougies analysées
 TIMEFRAME = os.environ.get("TIMEFRAME", "4h")
 BOUGIE_SECONDES = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400}.get(TIMEFRAME, 14400)
 
@@ -25,7 +25,19 @@ ATR_MIN_PCT = 0.08
 AGE_MAX_SECONDES = 30 * 60
 WARMUP = 50
 
-# Réglages de la stratégie gagnante (repli_tendance 4h, validée par l'explorateur)
+# Durée maximale d'une position, en bougies (utilisée par le backtest ET affichée dans l'alerte)
+DUREE_MAX_BOUGIES = 12
+PAUSE_SCAN_SECONDES = 300
+
+# Univers scanné : "volume" (les plus liquides, par défaut) ou "hausse" (plus fortes hausses du jour)
+CLASSEMENT_UNIVERS = os.environ.get("CLASSEMENT_UNIVERS", "volume")
+# Produits qui ne sont pas de vraies cryptos (actions tokenisées, or, stablecoin) : exclus du scan
+EXCLUS_BASES = {
+    "XAUT", "PAXG", "RWUSD",
+    "NVDAB", "MSTRB", "CRCLB", "SNDKB", "SOXLB", "SOXSB", "SPCXB",
+}
+
+# Stop et objectif en multiples d'ATR (stratégie en ligne : Bollinger + RSI, à valider par backtest)
 STOP_ATR = 1.5
 TP_ATR = 2.5
 

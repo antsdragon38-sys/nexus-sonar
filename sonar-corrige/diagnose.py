@@ -16,7 +16,7 @@ def charger():
     df = pd.read_csv(CSV_PATH, parse_dates=["date"])
     df["rendement_net"] = df["rendement"]
     df["win"] = df["rendement_net"] > 0
-    df["long_only"] = df.apply(lambda r: r["sortie"] > r["entree"], axis=1)
+    df["long_only"] = df["direction"] == "LONG"
     df["mois"] = df["date"].dt.to_period("M")
     df["heure"] = df["date"].dt.hour
     return df.sort_values("date").reset_index(drop=True)
@@ -130,7 +130,6 @@ def test_inversion(df):
 
 def verdict_final(df):
     sep("🎯 VERDICT FINAL")
-    winrate = df["win"].mean() * 100
     avg_net = df["rendement_net"].mean() * 100
     
     if avg_net >= 0.001:
