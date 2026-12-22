@@ -1,57 +1,49 @@
+from __future__ import annotations
+
 import os
-from collections import deque
-from flask import Flask, Response, jsonify
+from pathlib import Path
 
-from config import FUSEAU, TIMEFRAME  # noqa: F401
-from data_client import fetch_klines  # noqa: F401
+from dashboard import (
+    ETAT,
+    app,
+    api_etat,
+    favicon,
+    get_dashboard_html,
+    healthz,
+    index,
+    resolve_dashboard_path,
+)
 
-app = Flask(__name__)
+__all__ = [
+    "ETAT",
+    "app",
+    "api_etat",
+    "favicon",
+    "get_dashboard_html",
+    "healthz",
+    "index",
+    "resolve_dashboard_path",
+]
 
-ETAT = {
-    "signaux": deque(maxlen=50),
-    "marche": [],
-    "logs": deque(maxlen=100),
-    "scan_status": "Initialisation...",
-}
 
-DASHBOARD_HTML = "<!doctype html><html><body><h1>Nexus Sonar</h1><p>Service actif.</p></body></html>"
-
-
-def _get_snapshot():
+def _parse_port(raw: str | None, default: int = 10000) -> int:
+    if raw is None or not raw.strip():
+        return default
     try:
-        import sonar_state
-
-        if hasattr(sonar_state, "get_snapshot"):
-            return sonar_state.get_snapshot()
-        if hasattr(sonar_state, "get_etat_payload"):
-            return sonar_state.get_etat_payload().get("snapshot")
-        return getattr(sonar_state, "SNAPSHOT", None)
-    except Exception:
-        return None
+        port = int(raw.strip())
+    except ValueError:
+        return default
+    return port if 1 <= port <= 65535 else default
 
 
-@app.get("/")
-def index():
-    return Response(DASHBOARD_HTML, mimetype="text/html; charset=utf-8")
-
-
-@app.get("/healthz")
-def healthz():
-    return jsonify({"status": "ok"}), 200
-
-
-@app.get("/api/etat")
-def api_etat():
-    snapshot = _get_snapshot()
-    return jsonify({
-        "scan_status": ETAT["scan_status"],
-        "signaux": list(ETAT["signaux"]),
-        "marche": ETAT["marche"],
-        "logs": list(ETAT["logs"]),
-        "snapshot": snapshot,
-    }), 200
+def _ensure_dashboard_present() -> None:
+    dashboard_path = resolve_dashboard_path()
+    if dashboard_path is None:
+        fallback = Path(__file__).resolve().parent / "dashboard.html"
+        ETAT["logs"].append(f"WARN: dashboard.html introuvable ({fallback})")
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port, threaded=True)
+    _ensure_dashboard_present()
+    port = _parse_port(os.environ.get("PORT"), default=10000)
+    app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
