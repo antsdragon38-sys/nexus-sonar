@@ -1,11 +1,18 @@
 import math
 import time
+from collections import Counter, deque
 from datetime import datetime
-from typing import Any, Set
+from typing import Any, Dict, List, Optional, Set
 
 from config import (
-    BOUGIE_SECONDES, DUREE_MAX_BOUGIES, FUSEAU, PAUSE_SCAN_SECONDES, STOP_ATR, SYMBOLES_DEFAUT,
-    TIMEFRAME, TP_ATR,
+    BOUGIE_SECONDES,
+    DUREE_MAX_BOUGIES,
+    FUSEAU,
+    PAUSE_SCAN_SECONDES,
+    STOP_ATR,
+    SYMBOLES_DEFAUT,
+    TIMEFRAME,
+    TP_ATR,
 )
 from data_client import VARIATIONS_24H, ajouter_indicateurs, fetch_klines, get_symboles
 from validator import CandidateSignal, MarketContext, VerifiedSignal, nexus_validate
@@ -15,6 +22,7 @@ import telegram
 
 MOTIFS = {"WAIT": "score trop faible", "REJECT": "données périmées ou risque trop élevé"}
 MAX_ECHECS_RESEAU = 3
+DERNIERS_REJETS: deque = deque(maxlen=25)
 
 
 def fmt_prix(p: float) -> str:
@@ -42,7 +50,26 @@ def _fini(x: Any, defaut: float = 0.0) -> float:
     return x if math.isfinite(x) else defaut
 
 
+def _publier_snapshot(snapshot: Dict[str, Any]) -> None:
+    """Envoie le snapshot vers sonar_state si le module est présent."""
+    try:
+        import sonar_state
+
+        if hasattr(sonar_state, "set_snapshot"):
+            sonar_state.set_snapshot(snapshot)
+            return
+        if hasattr(sonar_state, "update_snapshot"):
+            sonar_state.update_snapshot(snapshot)
+            return
+        if hasattr(sonar_state, "SNAPSHOT") and isinstance(sonar_state.SNAPSHOT, dict):
+            sonar_state.SNAPSHOT.clear()
+            sonar_state.SNAPSHOT.update(snapshot)
+    except Exception as e:
+        dashboard.ajouter_log(f"[SONAR_DEBUG] publication snapshot impossible: {e}")
+
+
 def scanner_une_fois(deja_envoyes: Set[str]) -> int:
+    t0 = time.monotonic()
     try:
         symboles = get_symboles()
     except Exception as e:
@@ -53,7 +80,11 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
     dashboard.ajouter_log(f"🔄 Début du scan sur {len(symboles)} paires...")
 
     signaux_envoyes = 0
-    marche_data = []
+    candidats_detectes = 0
+    paires_analysees = 0
+    erreurs_scan = 0
+    rejets_compteur: Counter = Counter()
+    marche_data: List[Dict[str, Any]] = []
     echecs = 0
 
     for s in symboles:
@@ -71,6 +102,7 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             if len(df) < 200:
                 continue
             row = df.iloc[-1]
+            paires_analysees += 1
 
             marche_data.append({
                 "symbole": s.replace("USDT", ""),
@@ -81,7 +113,7 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             })
             dashboard.mettre_a_jour_marche(list(marche_data))
 
-            direction = None
+            direction: Optional[str] = None
             if row["sig_long"]:
                 direction = "LONG"
             elif row["sig_short"]:
@@ -90,6 +122,7 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             if direction is None:
                 continue
 
+            candidats_detectes += 1
             cle_unique = f"{s}_{direction}_{row['time']}"
             if cle_unique in deja_envoyes:
                 continue
@@ -107,17 +140,31 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
                 tp_price = entry_price - (TP_ATR * atr_val)
 
             cand = CandidateSignal(
-                symbole=s, direction=direction, source_type="mean_reversion",
-                entry_price=entry_price, stop_price=stop_price, timestamp=row["time"]
+                symbole=s,
+                direction=direction,
+                source_type="mean_reversion",
+                entry_price=entry_price,
+                stop_price=stop_price,
+                timestamp=row["time"],
             )
             ctx = MarketContext(symbole=s, df=df, now_ms=time.time() * 1000)
 
             result = nexus_validate(cand, ctx)
 
             if not isinstance(result, VerifiedSignal):
+                motif_code = str(result)
+                motif_texte = MOTIFS.get(motif_code, motif_code)
+                rejets_compteur[motif_code] += 1
+                DERNIERS_REJETS.append({
+                    "heure": datetime.now(FUSEAU).strftime("%H:%M:%S"),
+                    "symbole": s,
+                    "direction": direction,
+                    "motif": motif_code,
+                    "detail": motif_texte,
+                })
                 # Même bougie = même verdict : on ne la revalide pas à chaque scan
                 deja_envoyes.add(cle_unique)
-                dashboard.ajouter_log(f"❌ Signal {s} ({direction}) écarté : {MOTIFS.get(str(result), str(result))}")
+                dashboard.ajouter_log(f"❌ Signal {s} ({direction}) écarté : {motif_texte}")
                 continue
 
             try:
@@ -158,6 +205,7 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
             time.sleep(0.1)
 
         except Exception as e:
+            erreurs_scan += 1
             dashboard.ajouter_log(f"⚠️ Erreur sur {s}: {e}")
             echecs += 1
             if echecs >= MAX_ECHECS_RESEAU:
@@ -165,7 +213,34 @@ def scanner_une_fois(deja_envoyes: Set[str]) -> int:
                 break
             continue
 
-    dashboard.mettre_a_jour_scan_status(f"Scan terminé à {datetime.now(FUSEAU).strftime('%H:%M:%S')} - En attente.", False)
+    duree_s = round(time.monotonic() - t0, 2)
+    rejets_dict = dict(rejets_compteur)
+    debug_msg = (
+        f"[SONAR_DEBUG] paires={paires_analysees}/{len(symboles)} "
+        f"candidats={candidats_detectes} envoyes={signaux_envoyes} "
+        f"rejets={rejets_dict} erreurs={erreurs_scan} duree={duree_s}s"
+    )
+    dashboard.ajouter_log(debug_msg)
+
+    snapshot = {
+        "updated_at": datetime.now(FUSEAU).isoformat(),
+        "timeframe": TIMEFRAME,
+        "paires_totales": len(symboles),
+        "paires_analysees": paires_analysees,
+        "candidats_detectes": candidats_detectes,
+        "signaux_envoyes": signaux_envoyes,
+        "erreurs_scan": erreurs_scan,
+        "duree_secondes": duree_s,
+        "rejets": rejets_dict,
+        "derniers_rejets": list(DERNIERS_REJETS),
+        "debug": debug_msg,
+    }
+    _publier_snapshot(snapshot)
+
+    dashboard.mettre_a_jour_scan_status(
+        f"Scan terminé à {datetime.now(FUSEAU).strftime('%H:%M:%S')} - En attente.",
+        False,
+    )
     dashboard.ajouter_log(f"✅ Scan terminé. {signaux_envoyes} signal(s).")
     return signaux_envoyes
 
