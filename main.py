@@ -1,10 +1,12 @@
 import argparse
+import inspect
 import sys
+from typing import Callable, List
 
 from config import SYMBOLES_DEFAUT
 
 
-def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def _parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Nexus Sonar unifié (modulaire)")
     parser.add_argument(
         "--mode",
@@ -16,7 +18,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--frais", type=float, default=0.10, help="frais par ordre, en %")
     parser.add_argument("--glissement", type=float, default=0.05, help="glissement, en %")
     parser.add_argument("--duree", type=int, default=16, help="durée max d'un trade, en bougies")
-    parser.add_argument("--une-fois", action="store_true", help="mode live : un seul scan puis arrêt")
+    parser.add_argument(
+        "--une-fois",
+        action="store_true",
+        help="mode live : un seul scan puis arrêt",
+    )
     args = parser.parse_args(argv)
 
     if args.jours <= 0:
@@ -26,7 +32,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def main(argv: list[str] | None = None) -> None:
+def _call_live_scanner(runner: Callable[..., None], une_fois: bool) -> None:
+    params = inspect.signature(runner).parameters
+    if "une_fois" in params:
+        runner(une_fois=une_fois)
+        return
+    if une_fois:
+        raise RuntimeError(
+            "lancer_live() n'accepte pas encore le paramètre 'une_fois' ; impossible de garantir un seul scan."
+        )
+    runner()
+
+
+def main(argv: List[str] | None = None) -> None:
     args = _parse_args(argv)
 
     if args.mode == "test":
@@ -44,10 +62,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.mode == "live":
         from live_scanner import lancer_live
 
-        try:
-            lancer_live(une_fois=args.une_fois)
-        except TypeError:
-            lancer_live()
+        _call_live_scanner(lancer_live, args.une_fois)
         return
 
     from backtest_labo import run_backtest, run_labo
