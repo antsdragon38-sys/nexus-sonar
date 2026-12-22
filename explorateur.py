@@ -1,10 +1,12 @@
-"""Explorateur : teste plusieurs stratégies, en 1 h et en 4 h, avec plusieurs stops/objectifs,
-et ne retient que celles qui gagnent AUSSI sur une période de contrôle jamais utilisée pour choisir.
+"""Explorateur : teste plusieurs stratégies en 1h et 4h avec plusieurs stops/objectifs,
+et ne retient que celles qui performent aussi sur une période de contrôle hors échantillon.
 
 Lancement : python main.py --mode explorer --jours 365
 """
+
 import csv
-from itertools import product
+import math
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
 
 import numpy as np
@@ -15,42 +17,59 @@ from config import ATR_MIN_PCT, WARMUP
 from data_client import ajouter_indicateurs
 
 INTERVALLES = ["1h", "4h"]
-SORTIES = [(1.0, 1.5), (1.5, 2.5), (2.0, 2.0)]  # (stop, objectif) en multiples d'ATR
+SORTIES: List[Tuple[float, float]] = [(1.0, 1.5), (1.5, 2.5), (2.0, 2.0)]
 
 
-# ---------- les stratégies : chacune renvoie (signaux_long, signaux_short) ----------
-def _donchian(df):
-    return df["sig_long"].to_numpy(bool), df["sig_short"].to_numpy(bool)
+def _safe_bool_array(df: pd.DataFrame, mask: pd.Series) -> np.ndarray:
+    return mask.fillna(False).to_numpy(dtype=bool)
 
 
-def _donchian_inverse(df):
-    return df["sig_short"].to_numpy(bool), df["sig_long"].to_numpy(bool)
+# ---------- Stratégies : (signaux_long, signaux_short) ----------
+def _donchian(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+    if "sig_long" not in df.columns or "sig_short" not in df.columns:
+        empty = np.zeros(len(df), dtype=bool)
+        return empty, empty
+    return _safe_bool_array(df, df["sig_long"]), _safe_bool_array(df, df["sig_short"])
 
 
-def _rsi_extreme(df):
+def _donchian_inverse(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+    sl, ss = _donchian(df)
+    return ss, sl
+
+
+def _rsi_extreme(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
     ok = df["atr_pct"] >= ATR_MIN_PCT
-    return ((df["rsi"] < 25) & ok).to_numpy(bool), ((df["rsi"] > 75) & ok).to_numpy(bool)
+    long_m = (df["rsi"] < 25) & ok
+    short_m = (df["rsi"] > 75) & ok
+    return _safe_bool_array(df, long_m), _safe_bool_array(df, short_m)
 
 
-def _bollinger(df):
-    m, sd = df["close"].rolling(20).mean(), df["close"].rolling(20).std()
+def _bollinger(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+    close = df["close"]
+    mean = close.rolling(20).mean()
+    std = close.rolling(20).std().replace(0.0, np.nan)
     ok = df["atr_pct"] >= ATR_MIN_PCT
-    return ((df["close"] < m - 2 * sd) & ok).to_numpy(bool), ((df["close"] > m + 2 * sd) & ok).to_numpy(bool)
+    long_m = (close < (mean - 2.0 * std)) & ok
+    short_m = (close > (mean + 2.0 * std)) & ok
+    return _safe_bool_array(df, long_m), _safe_bool_array(df, short_m)
 
 
-def _repli_tendance(df):
-    long_ = (df["ema50"] > df["ema200"]) & (df["close"] > df["ema200"]) & (df["rsi"] < 40)
-    short = (df["ema50"] < df["ema200"]) & (df["close"] < df["ema200"]) & (df["rsi"] > 60)
-    return long_.to_numpy(bool), short.to_numpy(bool)
+def _repli_tendance(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+    long_m = (df["ema50"] > df["ema200"]) & (df["close"] > df["ema200"]) & (df["rsi"] < 40)
+    short_m = (df["ema50"] < df["ema200"]) & (df["close"] < df["ema200"]) & (df["rsi"] > 60)
+    return _safe_bool_array(df, long_m), _safe_bool_array(df, short_m)
 
 
-def _croisement_ema(df):
-    haut = (df["ema9"] > df["ema21"]) & (df["ema9"].shift(1) <= df["ema21"].shift(1))
-    bas = (df["ema9"] < df["ema21"]) & (df["ema9"].shift(1) >= df["ema21"].shift(1))
-    return (haut & (df["close"] > df["ema200"])).to_numpy(bool), (bas & (df["close"] < df["ema200"])).to_numpy(bool)
+def _croisement_ema(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+    ema9, ema21 = df["ema9"], df["ema21"]
+    haut = (ema9 > ema21) & (ema9.shift(1) <= ema21.shift(1))
+    bas = (ema9 < ema21) & (ema9.shift(1) >= ema21.shift(1))
+    long_m = haut & (df["close"] > df["ema200"])
+    short_m = bas & (df["close"] < df["ema200"])
+    return _safe_bool_array(df, long_m), _safe_bool_array(df, short_m)
 
 
-STRATEGIES: Dict[str, Callable] = {
+STRATEGIES: Dict[str, Callable[[pd.DataFrame], Tuple[np.ndarray, np.ndarray]]] = {
     "cassure": _donchian,
     "cassure_inverse": _donchian_inverse,
     "rsi_extreme": _rsi_extreme,
@@ -62,33 +81,88 @@ STRATEGIES: Dict[str, Callable] = {
 
 def _idx(arr: np.ndarray) -> List[int]:
     n = len(arr)
-    return [int(i) for i in np.flatnonzero(arr) if WARMUP <= i < n - 1]
+    start = max(0, int(WARMUP))
+    end = max(start, n - 1)
+    if start >= end:
+        return []
+    return [int(i) for i in np.flatnonzero(arr) if start <= i < end]
 
 
 def _charger(symboles: List[str], jours: int, interval: str) -> Dict[str, pd.DataFrame]:
     out: Dict[str, pd.DataFrame] = {}
     for s in symboles:
+        sym = str(s).strip().upper()
+        if not sym:
+            continue
         try:
-            df = backtest_labo.charger_historique(s, jours, interval=interval)
-            if len(df) < 250:
-                print(f"  {s} ignoré ({len(df)} bougies)")
+            df = backtest_labo.charger_historique(sym, jours, interval=interval)
+            if df is None or len(df) < 250 or "time" not in df.columns:
+                print(f"  {sym} ignoré (données insuffisantes)")
                 continue
-            df = ajouter_indicateurs(df)
-            df["symbole"] = s
-            out[s] = df
+            df_ind = ajouter_indicateurs(df.copy())
+            if df_ind is None or df_ind.empty:
+                print(f"  {sym} ignoré (indicateurs vides)")
+                continue
+            df_ind = df_ind.sort_values("time").reset_index(drop=True)
+            df_ind["symbole"] = sym
+            out[sym] = df_ind
         except Exception as exc:
-            print(f"  {s} ignoré ({exc})")
+            print(f"  {sym} ignoré ({exc})")
     return out
 
 
 def _decouper(trades: List[Dict[str, Any]], coupe: pd.Timestamp) -> Tuple[List[float], List[float]]:
-    avant = [t["rendement"] for t in trades if t["date"] < coupe]
-    apres = [t["rendement"] for t in trades if t["date"] >= coupe]
+    avant: List[float] = []
+    apres: List[float] = []
+    for t in trades:
+        if not isinstance(t, dict):
+            continue
+        dt = t.get("date")
+        rdt = t.get("rendement")
+        if dt is None or rdt is None:
+            continue
+        val = float(rdt)
+        if not math.isfinite(val):
+            continue
+        if pd.Timestamp(dt) < coupe:
+            avant.append(val)
+        else:
+            apres.append(val)
     return avant, apres
 
 
-def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float, duree: int) -> None:
-    frais, glis = frais_pct / 100.0, glis_pct / 100.0
+def _metric(stats: Dict[str, Any] | None, key: str) -> float:
+    if not isinstance(stats, dict):
+        return float("nan")
+    val = stats.get(key)
+    if val is None:
+        return float("nan")
+    fval = float(val)
+    return fval if math.isfinite(fval) else float("nan")
+
+
+def _fmt_pct(val: float) -> str:
+    return f"{val:+.2f}%" if math.isfinite(val) else "   n/a"
+
+
+def _fmt_t(val: float) -> str:
+    return f"{val:+.1f}" if math.isfinite(val) else " n/a"
+
+
+def explorer(
+    jours: int,
+    symboles: List[str],
+    frais_pct: float,
+    glis_pct: float,
+    duree: int,
+    export_csv: str = "explorateur_resultats.csv",
+) -> None:
+    if jours <= 0 or duree <= 0 or not symboles:
+        print("Paramètres invalides pour l'explorateur.")
+        return
+
+    frais = max(0.0, float(frais_pct)) / 100.0
+    glis = max(0.0, float(glis_pct)) / 100.0
     rng = np.random.default_rng(7)
     lignes: List[Dict[str, Any]] = []
     nb_tests = 0
@@ -99,21 +173,35 @@ def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float,
         if not donnees:
             print("  Aucune donnée : intervalle sauté.")
             continue
-        tmin = min(d["time"].min() for d in donnees.values())
-        tmax = max(d["time"].max() for d in donnees.values())
+
+        tmin = min(pd.Timestamp(d["time"].min()) for d in donnees.values())
+        tmax = max(pd.Timestamp(d["time"].max()) for d in donnees.values())
+        if tmax <= tmin:
+            print("  Plage temporelle nulle : intervalle sauté.")
+            continue
         coupe = tmin + (tmax - tmin) * 0.7
 
-        for (stop_m, tp_m) in SORTIES:
-            # Témoin : entrées au hasard avec les mêmes sorties
+        for stop_m, tp_m in SORTIES:
             hasard: List[Dict[str, Any]] = []
             for df in donnees.values():
                 n = len(df)
+                low_idx = max(0, int(WARMUP))
+                high_idx = max(low_idx + 1, n - 1)
+                if n <= low_idx + 2:
+                    continue
                 for direction in ("LONG", "SHORT"):
-                    ids = sorted(int(i) for i in rng.integers(WARMUP, max(WARMUP + 1, n - 2), size=300))
-                    hasard += backtest_labo.simuler_positions(
-                        df, ids, ["h"] * len(ids), frais, glis, duree, direction, False, None, stop_m, tp_m)
+                    pool = np.arange(low_idx, high_idx - 1)
+                    if len(pool) == 0:
+                        continue
+                    size = min(300, len(pool))
+                    ids = sorted(int(i) for i in rng.choice(pool, size=size, replace=False))
+                    hasard.extend(
+                        backtest_labo.simuler_positions(
+                            df, ids, ["h"] * len(ids), frais, glis, duree, direction, False, None, stop_m, tp_m
+                        )
+                    )
             _, h_ctrl = _decouper(hasard, coupe)
-            h_moy = float(np.mean(h_ctrl) * 100) if h_ctrl else float("nan")
+            h_moy = float(np.mean(h_ctrl) * 100.0) if h_ctrl else float("nan")
 
             for nom, fonction in STRATEGIES.items():
                 trades: List[Dict[str, Any]] = []
@@ -121,33 +209,59 @@ def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float,
                     sl, ss = fonction(df)
                     for direction, arr in (("LONG", sl), ("SHORT", ss)):
                         ids = _idx(arr)
-                        trades += backtest_labo.simuler_positions(
-                            df, ids, [nom] * len(ids), frais, glis, duree, direction, False, None, stop_m, tp_m)
+                        if not ids:
+                            continue
+                        trades.extend(
+                            backtest_labo.simuler_positions(
+                                df, ids, [nom] * len(ids), frais, glis, duree, direction, False, None, stop_m, tp_m
+                            )
+                        )
                 nb_tests += 1
                 avant, apres = _decouper(trades, coupe)
-                ra, rc = backtest_labo.resume_stats(avant), backtest_labo.resume_stats(apres)
+                ra = backtest_labo.resume_stats(avant)
+                rc = backtest_labo.resume_stats(apres)
                 lignes.append({
-                    "intervalle": interval, "strategie": nom, "stop": stop_m, "tp": tp_m,
-                    "n_reglage": len(avant), "moy_reglage": ra["moyen"] if ra else float("nan"),
-                    "n_controle": len(apres), "moy_controle": rc["moyen"] if rc else float("nan"),
-                    "t_controle": rc["t"] if rc else float("nan"), "hasard_controle": h_moy,
+                    "intervalle": interval,
+                    "strategie": nom,
+                    "stop": stop_m,
+                    "tp": tp_m,
+                    "n_reglage": len(avant),
+                    "moy_reglage": _metric(ra, "moyen"),
+                    "n_controle": len(apres),
+                    "moy_controle": _metric(rc, "moyen"),
+                    "t_controle": _metric(rc, "t"),
+                    "hasard_controle": h_moy,
                 })
 
     if not lignes:
         print("\nAucune donnée exploitable : rien à classer. Vérifie ta connexion.")
         return
 
-    lignes.sort(key=lambda r: (-9e9 if np.isnan(r["t_controle"]) else r["t_controle"]), reverse=True)
+    lignes.sort(
+        key=lambda r: float("-inf") if not math.isfinite(r["t_controle"]) else r["t_controle"],
+        reverse=True,
+    )
     print(f"\n===== EXPLORATEUR : {nb_tests} variantes testées ({jours} j), classées sur la période de CONTRÔLE =====")
     for r in lignes[:12]:
-        print(f"{r['intervalle']} {r['strategie']:<16} stop {r['stop']}/tp {r['tp']} | "
-              f"réglage n={r['n_reglage']:>4} moy={r['moy_reglage']:+.2f}% | "
-              f"CONTRÔLE n={r['n_controle']:>4} moy={r['moy_controle']:+.2f}% t={r['t_controle']:+.1f} | "
-              f"hasard {r['hasard_controle']:+.2f}%")
+        print(
+            f"{r['intervalle']} {r['strategie']:<16} stop {r['stop']}/tp {r['tp']} | "
+            f"réglage n={r['n_reglage']:>4} moy={_fmt_pct(r['moy_reglage'])} | "
+            f"CONTRÔLE n={r['n_controle']:>4} moy={_fmt_pct(r['moy_controle'])} t={_fmt_t(r['t_controle'])} | "
+            f"hasard {_fmt_pct(r['hasard_controle'])}"
+        )
 
-    retenues = [r for r in lignes
-                if r["n_controle"] >= 30 and r["moy_reglage"] > 0 and r["moy_controle"] > 0
-                and r["t_controle"] > 2 and r["moy_controle"] > r["hasard_controle"]]
+    retenues = [
+        r
+        for r in lignes
+        if r["n_controle"] >= 30
+        and math.isfinite(r["moy_reglage"])
+        and math.isfinite(r["moy_controle"])
+        and math.isfinite(r["t_controle"])
+        and r["moy_reglage"] > 0
+        and r["moy_controle"] > 0
+        and r["t_controle"] > 2
+        and (not math.isfinite(r["hasard_controle"]) or r["moy_controle"] > r["hasard_controle"])
+    ]
     faux_positifs = nb_tests * 0.023
     print(f"\nSur {nb_tests} variantes, environ {faux_positifs:.1f} passeraient 'par chance' le critère t > 2.")
     if not retenues:
@@ -155,13 +269,19 @@ def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float,
     else:
         print(f"RÉSULTAT : {len(retenues)} variante(s) retenue(s) :")
         for r in retenues:
-            print(f"  -> {r['intervalle']} {r['strategie']} stop {r['stop']}/tp {r['tp']} "
-                  f"(contrôle {r['moy_controle']:+.2f}% par trade, t={r['t_controle']:+.1f})")
-        print("Une seule retenue parmi beaucoup peut encore être de la chance : "
-              "relance dans quelques semaines avec de NOUVELLES données avant de t'y fier.")
+            print(
+                f"  -> {r['intervalle']} {r['strategie']} stop {r['stop']}/tp {r['tp']} "
+                f"(contrôle {_fmt_pct(r['moy_controle'])} par trade, t={_fmt_t(r['t_controle'])})"
+            )
+        print(
+            "Une seule retenue parmi beaucoup peut encore être de la chance : "
+            "relance dans quelques semaines avec de NOUVELLES données avant de t'y fier."
+        )
 
-    with open("explorateur_resultats.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(lignes[0].keys()))
-        w.writeheader()
-        w.writerows(lignes)
-    print("Export : explorateur_resultats.csv")
+    out_path = Path(export_csv)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(lignes[0].keys()))
+        writer.writeheader()
+        writer.writerows(lignes)
+    print(f"Export : {out_path}")
