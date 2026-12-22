@@ -1,4 +1,43 @@
-﻿.venv/
+﻿# Environnements virtuels
+.venv/
+venv/
+ENV/
+env/
+
+# Bytecode et caches Python / outils
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Secrets et variables d'environnement
+.env
+.env.*
+!.env.example
+
+# Données, exports et journaux
 *.csv
+*.parquet
+*.sqlite
+*.sqlite3
+*.db
+*.log
+logs/
+
+# Sorties graphiques générées (hors assets statiques suivis)
+*.png
+!assets/**/*.png
+
+# OS et éditeurs
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
