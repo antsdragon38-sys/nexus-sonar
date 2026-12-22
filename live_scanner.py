@@ -2,17 +2,17 @@ import time
 from datetime import datetime
 from typing import Set
 
-from config import TIMEFRAME, SYMBOLES_DEFAUT
-from data_client import ajouter_indicateurs, fetch_klines, get_symboles
-from validator import CandidateSignal, MarketContext, VerifiedSignal, nexus_validate
-from graphiques import graphique_signal
-from conseiller import Conseiller
 import dashboard
 import telegram
+from config import SYMBOLES_DEFAUT, TIMEFRAME
+from conseiller import Conseiller
+from data_client import ajouter_indicateurs, fetch_klines, get_symboles
+from graphiques import graphique_signal
+from validator import CandidateSignal, MarketContext, VerifiedSignal, nexus_validate
 
 CONSEILLER = Conseiller()
 
-def scanner_une_fois(deja_envoyes: Set[str]) -> int:
+def scanner_une_fois(deja_envoyes: set[str]) -> int:
     try:
         symboles = get_symboles()
     except Exception:
@@ -125,7 +125,7 @@ def lancer_live():
     dashboard.ajouter_log("🤖 Démarrage de Sonar 01 en mode H24...")
     dashboard.ajouter_log(f"⏱️ Timeframe : {TIMEFRAME} - Scan toutes les 5 minutes.")
     
-    deja_envoyes: Set[str] = set()
+    deja_envoyes: set[str] = set()
     dernier_rapport = time.time()
     
     while True:

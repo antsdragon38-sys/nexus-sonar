@@ -1,6 +1,7 @@
-from flask import Flask, render_template_string, jsonify
 from collections import deque
+
 from data_client import fetch_klines
+from flask import Flask, jsonify, render_template_string
 
 app = Flask(__name__)
 
