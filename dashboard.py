@@ -170,16 +170,17 @@ def index():
 
 @app.route("/api/etat")
 def api_etat():
+    _snap = None
+    try:
+        import sonar_state
+        _snap = sonar_state.get_snapshot() if hasattr(sonar_state, "get_snapshot") else getattr(sonar_state, "SNAPSHOT", None)
+    except Exception:
         _snap = None
-        try:
-            import sonar_state
-            _snap = sonar_state.get_snapshot() if hasattr(sonar_state, "get_snapshot") else getattr(sonar_state, "SNAPSHOT", None)
-        except Exception:
-            _snap = None
     return jsonify({
         "marche": ETAT["marche"],
-        "logs": list(ETAT["logs"], snapshot=_snap,
-        "scan_status": ETAT["scan_status"]
+        "logs": list(ETAT["logs"]),
+        "scan_status": ETAT["scan_status"],
+        "snapshot": _snap,
     })
 
 @app.route("/api/chart/<symbol>")
