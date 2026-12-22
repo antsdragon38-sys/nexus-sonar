@@ -173,7 +173,12 @@ def api_etat():
     _snap = None
     try:
         import sonar_state
-        _snap = sonar_state.get_snapshot() if hasattr(sonar_state, "get_snapshot") else getattr(sonar_state, "SNAPSHOT", None)
+        if hasattr(sonar_state, "get_snapshot"):
+            _snap = sonar_state.get_snapshot()
+        elif hasattr(sonar_state, "get_etat_payload"):
+            _snap = sonar_state.get_etat_payload().get("snapshot")
+        else:
+            _snap = getattr(sonar_state, "SNAPSHOT", None)
     except Exception:
         _snap = None
     return jsonify({

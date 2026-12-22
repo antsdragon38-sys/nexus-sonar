@@ -25,3 +25,8 @@ def get_etat_payload() -> dict:
             "signaux": list(latest_state["signaux"]),
             "snapshot": dict(latest_state["snapshot"]),
         }
+
+
+def get_snapshot() -> dict:
+    with state_lock:
+        return dict(latest_state["snapshot"])
