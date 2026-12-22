@@ -8,9 +8,9 @@ import numpy as np
 import pandas as pd
 
 from config import (
-    ATR_MIN_PCT, BASE_URL, BASE_URL_SECOURS, BOUGIE_SECONDES, FAPI_URL,
-    NB_TOP, STABLES, STOP_ATR, SUFFIXES_EXCLUS, TELEGRAM_CHAT_ID, TELEGRAM_TOKEN,
-    TIMEFRAME, TIMEOUT, VIP_WATCHLIST, VOLUME_MIN_USDT,
+    ATR_MIN_PCT, BASE_URL, BASE_URL_SECOURS, BOUGIE_SECONDES, CLASSEMENT_UNIVERS, EXCLUS_BASES,
+    FAPI_URL, NB_TOP, STABLES, STOP_ATR, SUFFIXES_EXCLUS, TIMEFRAME, TIMEOUT, VIP_WATCHLIST,
+    VOLUME_MIN_USDT,
 )
 
 COLONNES_KLINES = ["time", "open", "high", "low", "close", "volume", "ct", "qav", "nt", "tb", "tq", "i"]
@@ -39,32 +39,32 @@ def _binance_get(chemin: str, timeout: int = TIMEOUT) -> Any:
     raise derniere if derniere else RuntimeError("Binance injoignable")
 
 
-def envoyer_telegram(message: str) -> bool:
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("[Telegram non configuré]\n" + message.replace("<b>", "").replace("</b>", ""))
-        return True
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = urllib.parse.urlencode({"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}).encode("utf-8")
-    try:
-        http_json(url, data=payload, essais=2)
-        return True
-    except Exception as exc:
-        print(f"⚠️ Envoi Telegram échoué : {exc}")
+# Variation sur 24 h (en %) de chaque paire, remplie par get_symboles()
+VARIATIONS_24H: Dict[str, float] = {}
+
+
+def _paire_valide(d: Dict[str, Any]) -> bool:
+    symbole = d["symbol"]
+    if not symbole.endswith("USDT") or symbole.endswith(SUFFIXES_EXCLUS):
         return False
+    base = symbole[:-4]
+    if base in STABLES or base in EXCLUS_BASES:
+        return False
+    prix, variation = float(d["lastPrice"]), float(d["priceChangePercent"])
+    if abs(prix - 1.0) < 0.02 and abs(variation) < 1.0:  # stablecoin non listé
+        return False
+    return float(d["quoteVolume"]) >= VOLUME_MIN_USDT
 
 
 def get_symboles() -> List[str]:
     data = _binance_get("/api/v3/ticker/24hr", timeout=20)
-    paires = [d for d in data if d["symbol"].endswith("USDT") and not d["symbol"].endswith(SUFFIXES_EXCLUS) and d["symbol"][:-4] not in STABLES and float(d["quoteVolume"]) >= VOLUME_MIN_USDT]
-    top = sorted(paires, key=lambda x: float(x["priceChangePercent"]), reverse=True)[:NB_TOP]
+    for d in data:
+        if d["symbol"].endswith("USDT"):
+            VARIATIONS_24H[d["symbol"]] = float(d["priceChangePercent"])
+    paires = [d for d in data if _paire_valide(d)]
+    champ = "priceChangePercent" if CLASSEMENT_UNIVERS == "hausse" else "quoteVolume"
+    top = sorted(paires, key=lambda x: float(x[champ]), reverse=True)[:NB_TOP]
     return sorted({d["symbol"] for d in top} | set(VIP_WATCHLIST))
-
-
-def taux_eur() -> Optional[float]:
-    try:
-        return float(_binance_get("/api/v3/ticker/price?symbol=EURUSDT")["price"])
-    except Exception:
-        return None
 
 
 def fetch_klines(symbol: str, interval: str = TIMEFRAME, limit: int = 100, start: Optional[float] = None, end: Optional[float] = None) -> pd.DataFrame:
@@ -147,7 +147,10 @@ def ajouter_indicateurs(df: pd.DataFrame, funding_df: Optional[pd.DataFrame] = N
     df["bb_upper"] = df["bb_mid"] + 2.0 * df["bb_std"]
     df["bb_lower"] = df["bb_mid"] - 2.0 * df["bb_std"]
 
-    lookback_24 = max(1, (24 * 3600) // max(1, BOUGIE_SECONDES))
+    # Nombre de bougies dans 24 h, déduit des données (et non du réglage global : l'explorateur teste aussi la 1h)
+    pas = df["time"].diff().dropna().median()
+    secondes = pas.total_seconds() if pd.notna(pas) and pas.total_seconds() > 0 else BOUGIE_SECONDES
+    lookback_24 = max(1, round(86400 / secondes))
     df["chute24"] = df["close"] / df["close"].shift(lookback_24) - 1.0
 
     df["_t_ns"] = df["time"].astype("datetime64[ns]")
