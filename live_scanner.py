@@ -23,6 +23,7 @@ def scanner_une_fois(deja_envoyes: set[str]) -> int:
     
     signaux_envoyes = 0
     marche_data = []
+    rejets = []
 
     for s in symboles:
         try:
@@ -108,16 +109,34 @@ def scanner_une_fois(deja_envoyes: set[str]) -> int:
                         "tp": tp_price
                     })
             else:
+                motif = getattr(result, "reason", None) or getattr(result, "reject_reason", None) or "nexus_reject"
+                score = getattr(result, "probability", getattr(result, "score", None))
+                rejets.append({"symbole": s, "motif": str(motif), "score": score})
                 dashboard.ajouter_log(f"❌ Signal {s} rejeté par Nexus ({result})")
             
             time.sleep(0.1)
             
         except Exception as e:
+            rejets.append({"symbole": s, "motif": f"exception:{type(e).__name__}", "score": None})
             dashboard.ajouter_log(f"⚠️ Erreur sur {s}: {e}")
             continue
 
     dashboard.mettre_a_jour_scan_status(f"Scan terminé à {datetime.now().strftime('%H:%M:%S')} - En attente.", False)
     dashboard.ajouter_log(f"✅ Scan terminé. {signaux_envoyes} signal(s).")
+    if signaux_envoyes == 0:
+        motifs = {}
+        meilleur = None
+        for r in rejets:
+            motifs[r["motif"]] = motifs.get(r["motif"], 0) + 1
+            if r["score"] is not None and (meilleur is None or r["score"] > meilleur["score"]):
+                meilleur = r
+        if meilleur is not None:
+            s_sym, s_sc, s_mot = meilleur["symbole"], meilleur["score"], meilleur["motif"]
+            best_txt = f"{s_sym} ({s_sc:.1%}, {s_mot})"
+        else:
+            best_txt = "aucun score"
+        dashboard.ajouter_log(f"[SONAR_DEBUG] 0 signal | best={best_txt} | motifs={motifs}")
+
     return signaux_envoyes
 
 
