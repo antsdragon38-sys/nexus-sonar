@@ -1,3 +1,4 @@
+import os
 import re
 from collections import deque
 from datetime import datetime
@@ -15,6 +16,20 @@ ETAT = {
     "logs": deque(maxlen=100),
     "scan_status": "Initialisation...",
 }
+
+
+def _get_snapshot():
+    try:
+        import sonar_state
+
+        if hasattr(sonar_state, "get_snapshot"):
+            return sonar_state.get_snapshot()
+        if hasattr(sonar_state, "get_etat_payload"):
+            return sonar_state.get_etat_payload().get("snapshot")
+        return getattr(sonar_state, "SNAPSHOT", None)
+    except Exception:
+        return None
+
 
 DASHBOARD_HTML = """
 <!DOCTYPE html>
@@ -139,7 +154,6 @@ DASHBOARD_HTML = """
 
                 const consoleDiv = document.getElementById('console');
                 if (data.logs) {
-                    // Reste en bas si on y était (ou au premier affichage), sans bloquer la lecture plus haut
                     const enBas = consoleDiv.scrollHeight - consoleDiv.scrollTop - consoleDiv.clientHeight < 40;
                     consoleDiv.innerHTML = data.logs.map(l => `<div>${esc(l)}</div>`).join('');
                     if (enBas || premiereFois) {
@@ -224,46 +238,5 @@ def api_etat():
         "signaux": list(ETAT["signaux"]),
         "logs": list(ETAT["logs"]),
         "scan_status": ETAT["scan_status"],
+        "snapshot": _get_snapshot(),
     })
-
-
-@app.route("/api/chart/<symbol>")
-def api_chart(symbol):
-    if not re.fullmatch(r"[A-Z0-9]{2,20}", symbol):
-        return jsonify({"error": "symbole invalide"}), 400
-    try:
-        df = fetch_klines(symbol, interval=TIMEFRAME, limit=100)
-        klines = []
-        volumes = []
-
-        for _, row in df.iterrows():
-            t = int(row["time"].timestamp())
-            klines.append({
-                "time": t, "open": float(row["open"]), "high": float(row["high"]),
-                "low": float(row["low"]), "close": float(row["close"])
-            })
-            volumes.append({
-                "time": t, "value": float(row["volume"]),
-                "color": "#00d97e" if row["close"] >= row["open"] else "#ff3b30"
-            })
-
-        return jsonify({"klines": klines, "volumes": volumes})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-def mettre_a_jour_scan_status(status: str, en_cours: bool):
-    ETAT["scan_status"] = status
-
-
-def mettre_a_jour_marche(data: list):
-    ETAT["marche"] = data
-
-
-def ajouter_log(message: str):
-    print(message, flush=True)
-    ETAT["logs"].append(f"[{datetime.now(FUSEAU).strftime('%H:%M:%S')}] {message}")
-
-
-def ajouter_signal(signal: dict):
-    ETAT["signaux"].append(signal)
