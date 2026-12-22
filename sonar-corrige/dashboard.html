@@ -1,0 +1,30 @@
+﻿<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <title>Nexus Sonar</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; background: #0f172a; color: #e2e8f0; }
+    pre { background: #1e293b; padding: 16px; border-radius: 8px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <h1>Nexus Sonar</h1>
+  <p id="status">Chargement...</p>
+  <pre id="etat"></pre>
+  <script>
+    async function refresh() {
+      try {
+        const res = await fetch('/api/etat');
+        const data = await res.json();
+        document.getElementById('status').textContent = 'Statut : ' + (data.scan_status || 'OK');
+        document.getElementById('etat').textContent = JSON.stringify(data, null, 2);
+      } catch (e) {
+        document.getElementById('status').textContent = 'Erreur : ' + e;
+      }
+    }
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>
