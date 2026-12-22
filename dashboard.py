@@ -1,71 +1,95 @@
 import logging
 import os
-import threading
-import time
-from typing import Callable
+from collections import deque
+from pathlib import Path
+from typing import Any
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-logger = logging.getLogger("nexus.entrypoint")
+from flask import Flask, Response, jsonify
 
-from dashboard import app  # noqa: E402
-from live_scanner import lancer_live  # noqa: E402
+logger = logging.getLogger("nexus.dashboard")
 
-_bot_lock = threading.Lock()
-_bot_thread: threading.Thread | None = None
+BASE_DIR = Path(__file__).resolve().parent
+DASHBOARD_PATH = BASE_DIR / "dashboard.html"
+TEMPLATE_DASHBOARD_PATH = BASE_DIR / "templates" / "dashboard.html"
+
+app = Flask(__name__)
+
+ETAT: dict[str, Any] = {
+    "signaux": deque(maxlen=50),
+    "marche": [],
+    "logs": deque(maxlen=100),
+    "scan_status": "Initialisation...",
+}
 
 
-def _parse_port(raw: str | None, default: int = 8080) -> int:
-    if raw is None or not raw.strip():
-        return default
+def _resolve_dashboard_path() -> Path | None:
+    for candidate in (DASHBOARD_PATH, TEMPLATE_DASHBOARD_PATH):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def get_dashboard_html() -> str:
+    path = _resolve_dashboard_path()
+    if path is None:
+        return (
+            "<!doctype html><html><head><meta charset='utf-8'><title>Nexus Sonar</title></head>"
+            "<body><h1>Nexus Sonar</h1><p>dashboard.html manquant.</p></body></html>"
+        )
     try:
-        port = int(raw.strip())
-    except ValueError as exc:
-        raise ValueError(f"PORT invalide : {raw!r}") from exc
-    if not (1 <= port <= 65535):
-        raise ValueError(f"PORT hors limites (1-65535) : {port}")
-    return port
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.exception("Lecture impossible de %s", path)
+        return (
+            "<!doctype html><html><head><meta charset='utf-8'><title>Nexus Sonar</title></head>"
+            f"<body><h1>Nexus Sonar</h1><p>Erreur de lecture HTML : {exc}</p></body></html>"
+        )
 
 
-def _run_bot_loop(
-    runner: Callable[[], None],
-    base_delay_s: float = 10.0,
-    max_delay_s: float = 120.0,
-) -> None:
-    delay = base_delay_s
-    while True:
-        try:
-            runner()
-            logger.warning("lancer_live() terminé ; relance dans %.0fs", delay)
-            delay = base_delay_s
-        except Exception:
-            logger.exception("Erreur dans lancer_live() ; relance dans %.0fs", delay)
-            delay = min(delay * 2, max_delay_s)
-        time.sleep(delay)
+def _get_snapshot() -> Any:
+    try:
+        import sonar_state
 
-
-def ensure_bot_started() -> threading.Thread | None:
-    global _bot_thread
-    if os.environ.get("SONAR_DISABLE_AUTOSCAN") == "1":
-        logger.info("Autoscan désactivé via SONAR_DISABLE_AUTOSCAN=1")
+        if hasattr(sonar_state, "get_snapshot"):
+            return sonar_state.get_snapshot()
+        if hasattr(sonar_state, "get_etat_payload"):
+            payload = sonar_state.get_etat_payload()
+            return payload.get("snapshot") if isinstance(payload, dict) else None
+        return getattr(sonar_state, "SNAPSHOT", None)
+    except Exception:
         return None
 
-    with _bot_lock:
-        if _bot_thread is not None and _bot_thread.is_alive():
-            return _bot_thread
-        _bot_thread = threading.Thread(
-            target=_run_bot_loop,
-            args=(lancer_live,),
-            name="nexus-live-scanner",
-            daemon=True,
-        )
-        _bot_thread.start()
-        return _bot_thread
+
+@app.get("/")
+def index() -> Response:
+    return Response(get_dashboard_html(), mimetype="text/html; charset=utf-8")
+
+
+@app.get("/healthz")
+def healthz():
+    return jsonify({"status": "ok", "dashboard_present": _resolve_dashboard_path() is not None}), 200
+
+
+@app.get("/favicon.ico")
+def favicon():
+    return ("", 204)
+
+
+@app.get("/api/etat")
+def api_etat():
+    snapshot = _get_snapshot()
+    return jsonify(
+        {
+            "scan_status": ETAT["scan_status"],
+            "signaux": list(ETAT["signaux"]),
+            "marche": ETAT["marche"],
+            "logs": list(ETAT["logs"]),
+            "snapshot": snapshot,
+        }
+    ), 200
 
 
 if __name__ == "__main__":
-    port = _parse_port(os.environ.get("PORT"), default=10000)
-    ensure_bot_started()
+    raw_port = os.environ.get("PORT", "10000").strip()
+    port = int(raw_port) if raw_port.isdigit() else 10000
     app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
