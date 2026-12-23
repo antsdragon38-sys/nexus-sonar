@@ -19,7 +19,7 @@ from flask import Flask, jsonify, send_from_directory
 BASE_DIR = Path(__file__).resolve().parent
 DASHBOARD_FILE = BASE_DIR / "dashboard.html"
 
-BINANCE_URL = os.getenv("BINANCE_URL", "https://api.binance.com").rstrip("/")
+BINANCE_URL = os.getenv("BINANCE_URL", "https://data-api.binance.vision").rstrip("/")
 SONAR_AUTO_SCAN = os.getenv("SONAR_AUTO_SCAN", "1").strip() in ("1", "true", "yes", "on")
 SONAR_INTERVAL_SEC = max(10.0, float(os.getenv("SONAR_INTERVAL_SEC", "35")))
 SONAR_TIMEFRAME = os.getenv("SONAR_TIMEFRAME", "15m").strip()
@@ -76,6 +76,7 @@ _FEED_COOLDOWNS: dict[str, float] = {}
 _LAST_WARN_TS: dict[str, float] = {}
 _LAST_ALERT_STATE: dict[str, tuple[str, float]] = {}
 _NEWS_CACHE: dict[str, Any] = {"ts": 0.0, "items": [], "sentiment": 0.0, "sources_ok": 0}
+_STARTUP_LOGGED = False
 
 ETAT: dict[str, Any] = {
     "scan_status": "Initialisation",
@@ -496,6 +497,11 @@ def analyze_symbol(
 
 
 def run_scan_cycle() -> None:
+    global _STARTUP_LOGGED
+    if not _STARTUP_LOGGED:
+        _STARTUP_LOGGED = True
+        append_log(f"SRC BINANCE_URL={BINANCE_URL} symbols={','.join(SONAR_SYMBOLS)}")
+
     news_items, news_sentiment, sources_ok = fetch_news_bundle()
     results: list[dict[str, Any]] = []
     now_ts = time.time()
@@ -544,8 +550,14 @@ def run_scan_cycle() -> None:
             "last_scan_ts": now_ts,
         }
         if primary:
+            close_val = float(primary["close"])
             series = list(ETAT.get("marche") or [])
-            series.append({"ts": int(now_ts), "close": primary["close"], "score_norm": score_norm})
+            if series:
+                prev_close = float(series[-1].get("close", close_val))
+                if prev_close > 0 and abs(close_val - prev_close) / prev_close > 0.25:
+                    append_log(f"WARN Purge marche: saut >25% ({prev_close} -> {close_val})")
+                    series = []
+            series.append({"ts": int(now_ts), "close": close_val, "score_norm": score_norm})
             ETAT["marche"] = series[-80:]
 
     if results:
@@ -553,7 +565,7 @@ def run_scan_cycle() -> None:
         append_log(
             f"{primary_item['symbol']} {primary_item['phase']} "
             f"({primary_item['score_norm'] if primary_item['score_norm'] is not None else '-'}) "
-            f"[news={news_sentiment:+.2f}, srcs={sources_ok}]"
+            f"close={primary_item['close']} [news={news_sentiment:+.2f}, srcs={sources_ok}]"
         )
 
 
