@@ -1,54 +1,174 @@
+from __future__ import annotations
+
+import logging
 import os
+from typing import Dict, List, Set, Tuple
 
 try:
     from zoneinfo import ZoneInfo
-    FUSEAU = ZoneInfo("Europe/Paris")
+
+    FUSEAU: ZoneInfo | None = ZoneInfo("Europe/Paris")
 except Exception:
     FUSEAU = None
 
-# Timeframe des bougies analysées
-TIMEFRAME = os.environ.get("TIMEFRAME", "4h")
-BOUGIE_SECONDES = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400}.get(TIMEFRAME, 14400)
+logger = logging.getLogger("nexus.config")
 
-NB_TOP = 50
-VOLUME_MIN_USDT = 10_000_000
-VIP_WATCHLIST = ["BTCUSDT", "ETHUSDT", "ALGOUSDT", "NEARUSDT", "ZECUSDT", "SOLUSDT", "XRPUSDT"]
-SYMBOLES_DEFAUT = VIP_WATCHLIST + ["BNBUSDT", "ADAUSDT", "DOGEUSDT", "AVAXUSDT", "LINKUSDT"]
-SUFFIXES_EXCLUS = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
-STABLES = {
-    "USDC", "FDUSD", "TUSD", "USDP", "USD1", "RLUSD", "BUSD", "DAI", "USDE", "XUSD",
-    "PYUSD", "BFUSD", "USDS", "UST", "AEUR", "EUR", "EURI", "EURC", "GBP", "USDG", "U",
+
+def _parse_str_env(name: str, default: str, allowed: Tuple[str, ...] | None = None) -> str:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip()
+    if not value:
+        return default
+    if allowed is not None and value not in allowed:
+        logger.warning("Valeur invalide pour %s=%r (attendu %s), repli sur %r", name, value, allowed, default)
+        return default
+    return value
+
+
+def _parse_int_env(
+    name: str,
+    default: int,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning("Entier invalide pour %s=%r, repli sur %d", name, raw, default)
+        return default
+    if min_value is not None and value < min_value:
+        logger.warning("%s=%d < min (%d), repli sur %d", name, value, min_value, default)
+        return default
+    if max_value is not None and value > max_value:
+        logger.warning("%s=%d > max (%d), repli sur %d", name, value, max_value, default)
+        return default
+    return value
+
+
+def _parse_float_env(
+    name: str,
+    default: float,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        logger.warning("Flottant invalide pour %s=%r, repli sur %.4f", name, raw, default)
+        return default
+    if value != value or value in (float("inf"), float("-inf")):
+        logger.warning("Valeur non finie pour %s=%r, repli sur %.4f", name, raw, default)
+        return default
+    if min_value is not None and value < min_value:
+        logger.warning("%s=%.4f < min (%.4f), repli sur %.4f", name, value, min_value, default)
+        return default
+    if max_value is not None and value > max_value:
+        logger.warning("%s=%.4f > max (%.4f), repli sur %.4f", name, value, max_value, default)
+        return default
+    return value
+
+
+TIMEFRAME_SECONDS: Dict[str, int] = {
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
 }
 
-ATR_MIN_PCT = 0.08
+TIMEFRAME: str = _parse_str_env("TIMEFRAME", "4h", allowed=tuple(TIMEFRAME_SECONDS.keys()))
+BOUGIE_SECONDES: int = TIMEFRAME_SECONDS[TIMEFRAME]
+
+NB_TOP: int = _parse_int_env("NB_TOP", 50, min_value=1, max_value=500)
+VOLUME_MIN_USDT: float = _parse_float_env("VOLUME_MIN_USDT", 10_000_000.0, min_value=0.0)
+VIP_WATCHLIST: List[str] = [
+    "BTCUSDT",
+    "ETHUSDT",
+    "ALGOUSDT",
+    "NEARUSDT",
+    "ZECUSDT",
+    "SOLUSDT",
+    "XRPUSDT",
+]
+SYMBOLES_DEFAUT: List[str] = VIP_WATCHLIST + [
+    "BNBUSDT",
+    "ADAUSDT",
+    "DOGEUSDT",
+    "AVAXUSDT",
+    "LINKUSDT",
+]
+SUFFIXES_EXCLUS: Tuple[str, ...] = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
+STABLES: Set[str] = {
+    "USDC",
+    "FDUSD",
+    "TUSD",
+    "USDP",
+    "USD1",
+    "RLUSD",
+    "BUSD",
+    "DAI",
+    "USDE",
+    "XUSD",
+    "PYUSD",
+    "BFUSD",
+    "USDS",
+    "UST",
+    "AEUR",
+    "EUR",
+    "EURI",
+    "EURC",
+    "GBP",
+    "USDG",
+    "U",
+}
+
+ATR_MIN_PCT: float = _parse_float_env("ATR_MIN_PCT", 0.08, min_value=0.0)
 # Un signal n'est accepté que dans les 30 minutes qui suivent la clôture de sa bougie
-AGE_MAX_SECONDES = 30 * 60
-WARMUP = 50
+AGE_MAX_SECONDES: int = _parse_int_env("AGE_MAX_SECONDES", 30 * 60, min_value=1)
+WARMUP: int = _parse_int_env("WARMUP", 50, min_value=1)
 
 # Durée maximale d'une position, en bougies (utilisée par le backtest ET affichée dans l'alerte)
-DUREE_MAX_BOUGIES = 12
-PAUSE_SCAN_SECONDES = 300
+DUREE_MAX_BOUGIES: int = _parse_int_env("DUREE_MAX_BOUGIES", 12, min_value=1)
+PAUSE_SCAN_SECONDES: int = _parse_int_env("PAUSE_SCAN_SECONDES", 300, min_value=5)
 
 # Univers scanné : "volume" (les plus liquides, par défaut) ou "hausse" (plus fortes hausses du jour)
-CLASSEMENT_UNIVERS = os.environ.get("CLASSEMENT_UNIVERS", "volume")
+CLASSEMENT_UNIVERS: str = _parse_str_env("CLASSEMENT_UNIVERS", "volume", allowed=("volume", "hausse"))
+
 # Produits qui ne sont pas de vraies cryptos (actions tokenisées, or, stablecoin) : exclus du scan
-EXCLUS_BASES = {
-    "XAUT", "PAXG", "RWUSD",
-    "NVDAB", "MSTRB", "CRCLB", "SNDKB", "SOXLB", "SOXSB", "SPCXB",
+EXCLUS_BASES: Set[str] = {
+    "XAUT",
+    "PAXG",
+    "RWUSD",
+    "NVDAB",
+    "MSTRB",
+    "CRCLB",
+    "SNDKB",
+    "SOXLB",
+    "SOXSB",
+    "SPCXB",
 }
 
 # Stop et objectif en multiples d'ATR (stratégie en ligne : Bollinger + RSI, à valider par backtest)
-STOP_ATR = 1.5
-TP_ATR = 2.5
+STOP_ATR: float = _parse_float_env("STOP_ATR", 1.5, min_value=0.05, max_value=20.0)
+TP_ATR: float = _parse_float_env("TP_ATR", 2.5, min_value=0.05, max_value=50.0)
 
 # Paramètres Nexus Validate
-CONFIDENCE_MIN = 0.30
-MAX_ATR_PCT_RISK = 6.0
-MAX_STOP_DIST_PCT = 8.0
+CONFIDENCE_MIN: float = _parse_float_env("CONFIDENCE_MIN", 0.30, min_value=0.0, max_value=1.0)
+MAX_ATR_PCT_RISK: float = _parse_float_env("MAX_ATR_PCT_RISK", 6.0, min_value=0.1, max_value=100.0)
+MAX_STOP_DIST_PCT: float = _parse_float_env("MAX_STOP_DIST_PCT", 8.0, min_value=0.1, max_value=100.0)
 
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
-BASE_URL = os.environ.get("BINANCE_URL", "https://api.binance.com")
-BASE_URL_SECOURS = "https://data-api.binance.vision"
-FAPI_URL = os.environ.get("BINANCE_FAPI_URL", "https://fapi.binance.com")
-TIMEOUT = 10
+TELEGRAM_TOKEN: str = os.environ.get("TELEGRAM_TOKEN", "").strip()
+TELEGRAM_CHAT_ID: str = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+BASE_URL: str = _parse_str_env("BINANCE_URL", "https://api.binance.com")
+BASE_URL_SECOURS: str = _parse_str_env("BINANCE_BACKUP_URL", "https://data-api.binance.vision")
+FAPI_URL: str = _parse_str_env("BINANCE_FAPI_URL", "https://fapi.binance.com")
+TIMEOUT: int = _parse_int_env("BINANCE_TIMEOUT", 10, min_value=1, max_value=120)
