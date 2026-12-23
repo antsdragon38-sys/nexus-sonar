@@ -4,6 +4,7 @@ import importlib
 import os
 import threading
 import time
+import traceback as _tb
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Union
 
@@ -17,8 +18,9 @@ ETAT: dict[str, Any] = {
     "logs": [],
 }
 
-_SCANNER_HOOK_LOCK = threading.Lock()
-_SCANNER_HOOK_STARTED = False
+_SCANNER_LOCK = threading.Lock()
+_SCANNER_INSTANCE: Any | None = None
+_SCANNER_ERROR: str | None = None
 
 
 def _load_scanner_module() -> Any | None:
@@ -28,27 +30,69 @@ def _load_scanner_module() -> Any | None:
         return None
 
 
-def _ensure_scanner_started() -> None:
-    global _SCANNER_HOOK_STARTED
-    mod = _load_scanner_module()
-    if mod is None:
-        return
+def _fetch_live_metrics() -> tuple[str, str, float | None, float | None, list[dict[str, Any]]]:
+    symbol = "BTCUSDT"
+    try:
+        dc = importlib.import_module("data_client")
+        get_syms = getattr(dc, "get_symboles", None)
+        if callable(get_syms):
+            syms = get_syms()
+            if isinstance(syms, (list, tuple)) and syms:
+                symbol = str(syms[0])
 
-    ensure_fn: Callable[[], None] | None = getattr(mod, "ensure_background_scanner", None)
-    if callable(ensure_fn):
-        ensure_fn()
-        return
+        fetch_klines = getattr(dc, "fetch_klines", None)
+        if not callable(fetch_klines):
+            return (symbol, "NO_DATA", None, None, [])
 
-    run_fn: Callable[[], None] | None = getattr(mod, "run_scan_cycle", None)
-    if not callable(run_fn):
-        return
+        df = fetch_klines(symbol)
+        add_ind = getattr(dc, "ajouter_indicateurs", None)
+        if callable(add_ind) and df is not None:
+            df = add_ind(df)
 
-    with _SCANNER_HOOK_LOCK:
-        if _SCANNER_HOOK_STARTED:
-            return
-        thread = threading.Thread(target=run_fn, name="sonar-fallback-scan", daemon=True)
-        thread.start()
-        _SCANNER_HOOK_STARTED = True
+        if df is None or getattr(df, "empty", True):
+            return (symbol, "EMPTY", None, None, [])
+
+        records = df.tail(120).to_dict(orient="records")
+        last = records[-1]
+        close_val = last.get("close")
+        close = float(close_val) if close_val is not None else None
+
+        delta_pct: float | None = None
+        if len(records) >= 2 and close is not None:
+            prev_val = records[-2].get("close")
+            if prev_val not in (None, 0):
+                delta_pct = round(((close - float(prev_val)) / float(prev_val)) * 100.0, 4)
+
+        phase = str(last.get("phase") or ("BULL" if (delta_pct or 0) >= 0 else "BEAR"))
+        return (symbol, phase, close, delta_pct, records)
+    except Exception as exc:
+        ETAT["scan_error"] = f"{type(exc).__name__}: {exc}"
+        return (symbol, "ERROR", None, None, [])
+
+
+def _ensure_live_scanner() -> None:
+    global _SCANNER_INSTANCE, _SCANNER_ERROR
+    with _SCANNER_LOCK:
+        if _SCANNER_INSTANCE is not None:
+            is_running = getattr(_SCANNER_INSTANCE, "is_running", None)
+            if callable(is_running) and is_running():
+                return
+        try:
+            ls_mod = importlib.import_module("live_scanner")
+            scanner_cls = getattr(ls_mod, "LiveScanner")
+            scanner = scanner_cls(
+                etat=ETAT,
+                fetch_metrics=_fetch_live_metrics,
+                interval_sec=float(os.getenv("SONAR_SCAN_INTERVAL_SEC", "30")),
+                max_age_sec=float(os.getenv("SONAR_MAX_AGE_SEC", "120")),
+            )
+            scanner.start()
+            _SCANNER_INSTANCE = scanner
+            _SCANNER_ERROR = None
+        except Exception as exc:
+            _SCANNER_ERROR = f"{type(exc).__name__}: {exc}"
+            ETAT["scan_error"] = _SCANNER_ERROR
+            ETAT["scan_trace"] = _tb.format_exc(limit=3)
 
 
 def _is_valid_path_token(value: str) -> bool:
@@ -135,25 +179,17 @@ def get_dashboard_html() -> str:
 
 @app.get("/")
 def index() -> Response:
-    _ensure_scanner_started()
+    _ensure_live_scanner()
     return Response(get_dashboard_html(), mimetype="text/html; charset=utf-8")
 
 
 @app.get("/api/etat")
 def api_etat() -> Response:
-    _ensure_scanner_started()
-    mod = _load_scanner_module()
-    if mod is not None:
-        snapshot_fn: Callable[[], dict[str, Any]] | None = getattr(mod, "_get_snapshot", None)
-        if callable(snapshot_fn):
-            return jsonify(snapshot_fn())
-        remote_etat = getattr(mod, "ETAT", None)
-        build_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = getattr(mod, "build_etat_payload", None)
-        if isinstance(remote_etat, dict) and callable(build_fn):
-            return jsonify(build_fn(remote_etat))
-        if isinstance(remote_etat, dict):
-            return jsonify(remote_etat)
-    return jsonify(ETAT)
+    _ensure_live_scanner()
+    payload = dict(ETAT)
+    if _SCANNER_INSTANCE is not None and callable(getattr(_SCANNER_INSTANCE, "stats", None)):
+        payload["scanner_stats"] = _SCANNER_INSTANCE.stats()
+    return jsonify(payload)
 
 
 @app.get("/favicon.ico")
@@ -163,30 +199,22 @@ def favicon() -> Response:
 
 @app.get("/healthz")
 def healthz() -> tuple[Response, int]:
-    _ensure_scanner_started()
-    mod = _load_scanner_module()
-    extra: dict[str, Any] = {}
-    if mod is not None:
-        symbols = getattr(mod, "SONAR_SYMBOLS", None)
-        cache = getattr(mod, "_SYMBOL_RESULTS", None)
-        etat_remote = getattr(mod, "ETAT", None)
-        if isinstance(symbols, list):
-            extra["universe_size"] = len(symbols)
-        if isinstance(cache, dict):
-            extra["cached_symbols"] = len(cache)
-        if isinstance(etat_remote, dict) and isinstance(etat_remote.get("last_scan_ts"), (int, float)):
-            extra["age_sec"] = max(0, int(time.time() - float(etat_remote["last_scan_ts"])))
-
-    return (
-        jsonify(
-            {
-                "status": "ok",
-                "dashboard_present": resolve_dashboard_path() is not None,
-                **extra,
-            }
-        ),
-        200,
+    _ensure_live_scanner()
+    running = bool(
+        _SCANNER_INSTANCE is not None
+        and callable(getattr(_SCANNER_INSTANCE, "is_running", None))
+        and _SCANNER_INSTANCE.is_running()
     )
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "dashboard_present": resolve_dashboard_path() is not None,
+        "scanner_running": running,
+    }
+    if _SCANNER_ERROR:
+        payload["scanner_error"] = _SCANNER_ERROR
+    if isinstance(ETAT.get("last_scan_ts"), (int, float)):
+        payload["age_sec"] = max(0, int(time.time() - float(ETAT["last_scan_ts"])))
+    return (jsonify(payload), 200)
 
 
 __all__ = [
