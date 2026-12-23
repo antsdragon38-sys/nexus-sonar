@@ -153,6 +153,8 @@ if not _has_rule("/api/etat"):
             marche = _sanitize_json_value(list(payload.get("marche", [])))
             logs = _sanitize_json_value(list(payload.get("logs", [])))
             status = str(payload.get("scan_status", "Initialisation..."))
+            eclosion = _sanitize_json_value(payload.get("eclosion"))
+            eclosions = _sanitize_json_value(list(payload.get("eclosions", [])))
         return jsonify(
             {
                 "scan_status": status,
@@ -160,6 +162,8 @@ if not _has_rule("/api/etat"):
                 "marche": marche,
                 "logs": logs,
                 "snapshot": snapshot,
+                "eclosion": eclosion,
+                "eclosions": eclosions,
             }
         ), 200
 
@@ -185,9 +189,15 @@ def _parse_float_env(name: str, default: float, min_val: float) -> float:
     return val if math.isfinite(val) and val >= min_val else default
 
 
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _auto_scan_enabled() -> bool:
-    raw = os.environ.get("SONAR_AUTO_SCAN", "0").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    return _parse_bool_env("SONAR_AUTO_SCAN", default=False)
 
 
 def _to_finite_float(value: Any) -> float | None:
@@ -208,7 +218,6 @@ def _append_diag_log(message: str) -> None:
             ETAT["logs"] = logs[-100:]
 
 
-# Garde-fou anti-spam : mise en cooldown des symboles rejetés en 400 (ex. faute de frappe)
 _SYMBOL_COOLDOWN_SEC = 900.0
 _symbol_cooldown_until: dict[str, float] = {}
 _symbol_last_logged_at: dict[str, float] = {}
@@ -229,7 +238,9 @@ def _set_symbol_cooldown(symbol: str, now: float, cooldown_sec: float = _SYMBOL_
         _symbol_cooldown_until[symbol] = now + cooldown_sec
 
 
-def _log_symbol_warning_throttled(symbol: str, message: str, now: float, min_interval_sec: float = 900.0) -> None:
+def _log_symbol_warning_throttled(
+    symbol: str, message: str, now: float, min_interval_sec: float = 900.0
+) -> None:
     with _symbol_guard_lock:
         last_at = _symbol_last_logged_at.get(symbol, 0.0)
         if now - last_at < min_interval_sec:
@@ -249,10 +260,12 @@ def _compute_ema(values: list[float], period: int) -> float:
 
 def _compute_eclosion_metrics(
     series: list[dict[str, Any]],
+    vol_ratio_min: float = 1.8,
+    range_max_pct: float = 3.5,
 ) -> tuple[float | None, float | None, dict[str, Any]]:
     """
     Calcule trend_norm, momentum_norm et les métriques d'éclosion (squeeze, volume_ratio,
-    breakout_pct, phase, risk_flag) à partir d'une série OHLCV.
+    breakout_pct, phase, risk_flag, score_eclosion) à partir d'une série OHLCV.
     """
     closes = [c for item in series if (c := _to_finite_float(item.get("close"))) is not None]
     highs = [h for item in series if (h := _to_finite_float(item.get("high"))) is not None]
@@ -274,7 +287,6 @@ def _compute_eclosion_metrics(
     mom_base = closes[-1 - mom_lookback]
     mom_raw = (last_close - mom_base) / mom_base if mom_base > 0.0 else 0.0
 
-    # Compression / expansion de volatilité (range récent vs historique)
     window_highs = highs[-20:] if len(highs) >= 20 else highs
     window_lows = lows[-20:] if len(lows) >= 20 else lows
     range_pct = 0.0
@@ -295,13 +307,16 @@ def _compute_eclosion_metrics(
         if vol_avg > 0.0:
             vol_ratio = volumes[-1] / vol_avg
 
-    squeeze_active = range_pct < 0.035
-    volume_spike = vol_ratio >= 1.8
+    range_pct_display = round(range_pct * 100.0, 2)
+    squeeze_active = range_pct_display < range_max_pct
+    volume_spike = vol_ratio >= vol_ratio_min
 
     if breakout_up and volume_spike:
         phase = "ECLOSION_HAUSS"
     elif breakdown_dn and volume_spike:
         phase = "ECLOSION_BAISS"
+    elif squeeze_active and vol_ratio >= 1.25:
+        phase = "PRE_ECLOSION"
     elif squeeze_active:
         phase = "COMPRESSION"
     else:
@@ -317,11 +332,14 @@ def _compute_eclosion_metrics(
     trend_norm = max(-1.0, min(1.0, trend_raw * 40.0))
     momentum_norm = max(-1.0, min(1.0, mom_raw * 30.0 * boost))
 
+    score_eclosion = min(1.0, max(0.0, (vol_ratio / max(vol_ratio_min, 0.1)) * 0.6 + (0.4 if squeeze_active else 0.0)))
+
     telemetry = {
         "phase": phase,
         "risk_flag": risk_flag,
-        "range_pct": round(range_pct * 100.0, 2),
+        "range_pct": range_pct_display,
         "vol_ratio": round(vol_ratio, 2),
+        "score_eclosion": round(score_eclosion, 3),
         "squeeze": squeeze_active,
         "breakout_up": breakout_up,
         "breakdown_dn": breakdown_dn,
@@ -376,7 +394,7 @@ def _fetch_binance_klines(
     for url in endpoints:
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "NexusSonar/1.2 (+https://mon-sonar-1.onrender.com)"},
+            headers={"User-Agent": "NexusSonar/1.3 (+https://mon-sonar-1.onrender.com)"},
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
@@ -415,7 +433,7 @@ def _fetch_binance_klines(
                 all_http_400 = False
             _log_symbol_warning_throttled(
                 norm_symbol,
-                f"Échec récupération klines sur {url} : HTTP {exc.code} (cooldown {int(_SYMBOL_COOLDOWN_SEC)}s si 400)",
+                f"Échec récupération klines sur {url} : HTTP {exc.code}",
                 now,
             )
         except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
@@ -449,9 +467,12 @@ def _build_fetch_metrics() -> Callable[[], tuple[str, str, float | None, float |
 
     timeframe = os.environ.get("SONAR_TIMEFRAME", "15m").strip() or "15m"
     timeout_sec = _parse_float_env("SONAR_HTTP_TIMEOUT_SEC", default=8.0, min_val=2.0)
+    vol_ratio_min = _parse_float_env("SONAR_VOL_RATIO_MIN", default=1.8, min_val=1.0)
+    range_max_pct = _parse_float_env("SONAR_RANGE_MAX_PCT", default=3.5, min_val=0.2)
+    preview_mode = _parse_bool_env("SONAR_ECLOSION_PREVIEW", default=False)
 
     def _market_fetch_metrics() -> tuple[str, str, float | None, float | None, list[dict[str, Any]]]:
-        best_candidate: tuple[float, str, float | None, float | None, list[dict[str, Any]], dict[str, Any]] | None = None
+        candidates: list[tuple[float, str, float | None, float | None, list[dict[str, Any]], dict[str, Any]]] = []
         last_err: Exception | None = None
         now = time.monotonic()
 
@@ -465,31 +486,49 @@ def _build_fetch_metrics() -> Callable[[], tuple[str, str, float | None, float |
                     limit=80,
                     timeout_sec=timeout_sec,
                 )
-                trend_norm, momentum_norm, telemetry = _compute_eclosion_metrics(series)
+                trend_norm, momentum_norm, telemetry = _compute_eclosion_metrics(
+                    series,
+                    vol_ratio_min=vol_ratio_min,
+                    range_max_pct=range_max_pct,
+                )
                 if trend_norm is None or momentum_norm is None:
                     _append_diag_log(f"eclosion: série insuffisante pour {symbol} ({telemetry.get('phase')})")
                     continue
 
                 intensity = abs(trend_norm) * 0.4 + abs(momentum_norm) * 0.6
-                if telemetry.get("phase") in {"ECLOSION_HAUSS", "ECLOSION_BAISS"}:
+                phase = telemetry.get("phase")
+                if phase in {"ECLOSION_HAUSS", "ECLOSION_BAISS"}:
                     intensity += 0.5
+                elif phase == "PRE_ECLOSION":
+                    intensity += 0.2
                 if telemetry.get("risk_flag") == "LOW_LIQUIDITY":
                     intensity -= 0.5
 
-                candidate = (intensity, symbol, trend_norm, momentum_norm, series, telemetry)
-                if best_candidate is None or candidate[0] > best_candidate[0]:
-                    best_candidate = candidate
+                candidates.append((intensity, symbol, trend_norm, momentum_norm, series, telemetry))
             except Exception as exc:
                 last_err = exc
 
-        if best_candidate is not None:
-            _, chosen_symbol, trend_norm, momentum_norm, series, telemetry = best_candidate
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            _, chosen_symbol, trend_norm, momentum_norm, series, telemetry = candidates[0]
+            ranking = [
+                {"symbol": sym, "timeframe": timeframe, **tel}
+                for _, sym, _, _, _, tel in candidates
+            ]
             with STATE_LOCK:
                 if isinstance(ETAT, dict):
                     ETAT["eclosion"] = {"symbol": chosen_symbol, "timeframe": timeframe, **telemetry}
-            if telemetry.get("phase") in {"ECLOSION_HAUSS", "ECLOSION_BAISS"}:
+                    ETAT["eclosions"] = ranking
+
+            phase = telemetry.get("phase")
+            if phase in {"ECLOSION_HAUSS", "ECLOSION_BAISS"}:
                 _append_diag_log(
-                    f"ALERTE {telemetry['phase']} sur {chosen_symbol} "
+                    f"ALERTE {phase} sur {chosen_symbol} "
+                    f"(vol_ratio={telemetry['vol_ratio']}x, range={telemetry['range_pct']}%)"
+                )
+            elif preview_mode and phase == "PRE_ECLOSION":
+                _append_diag_log(
+                    f"RADAR PRE_ECLOSION sur {chosen_symbol} "
                     f"(vol_ratio={telemetry['vol_ratio']}x, range={telemetry['range_pct']}%)"
                 )
             return (chosen_symbol, timeframe, trend_norm, momentum_norm, series)
