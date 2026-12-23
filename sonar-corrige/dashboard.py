@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import logging
 import os
+import threading
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -14,11 +17,14 @@ TEMPLATE_DASHBOARD_PATH = BASE_DIR / "templates" / "dashboard.html"
 
 app = Flask(__name__)
 
+_ETAT_LOCK = threading.Lock()
+
 ETAT: dict[str, Any] = {
     "signaux": deque(maxlen=50),
     "marche": [],
     "logs": deque(maxlen=100),
     "scan_status": "Initialisation...",
+    "snapshot": None,
 }
 
 
@@ -51,13 +57,37 @@ def _get_snapshot() -> Any:
         import sonar_state
 
         if hasattr(sonar_state, "get_snapshot"):
-            return sonar_state.get_snapshot()
+            snap = sonar_state.get_snapshot()
+            if snap is not None:
+                return snap
         if hasattr(sonar_state, "get_etat_payload"):
             payload = sonar_state.get_etat_payload()
-            return payload.get("snapshot") if isinstance(payload, dict) else None
-        return getattr(sonar_state, "SNAPSHOT", None)
-    except Exception:
-        return None
+            if isinstance(payload, dict) and payload.get("snapshot") is not None:
+                return payload.get("snapshot")
+        snap = getattr(sonar_state, "SNAPSHOT", None)
+        if snap is not None:
+            return snap
+    except ImportError as exc:
+        logger.debug("Module sonar_state absent : %s", exc)
+    except Exception as exc:
+        logger.warning("Lecture snapshot sonar_state en échec : %s", exc)
+
+    with _ETAT_LOCK:
+        return ETAT.get("snapshot")
+
+
+def _parse_port(raw: str | None, default: int = 10000) -> int:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        port = int(raw.strip())
+    except ValueError:
+        logger.warning("PORT invalide (%r), repli sur %d", raw, default)
+        return default
+    if not (1 <= port <= 65535):
+        logger.warning("PORT hors plage (%d), repli sur %d", port, default)
+        return default
+    return port
 
 
 @app.get("/")
@@ -78,18 +108,17 @@ def favicon():
 @app.get("/api/etat")
 def api_etat():
     snapshot = _get_snapshot()
-    return jsonify(
-        {
-            "scan_status": ETAT["scan_status"],
-            "signaux": list(ETAT["signaux"]),
-            "marche": ETAT["marche"],
-            "logs": list(ETAT["logs"]),
+    with _ETAT_LOCK:
+        payload = {
+            "scan_status": ETAT.get("scan_status", "Initialisation..."),
+            "signaux": list(ETAT.get("signaux", ())),
+            "marche": list(ETAT.get("marche", ())),
+            "logs": list(ETAT.get("logs", ())),
             "snapshot": snapshot,
         }
-    ), 200
+    return jsonify(payload), 200
 
 
 if __name__ == "__main__":
-    raw_port = os.environ.get("PORT", "10000").strip()
-    port = int(raw_port) if raw_port.isdigit() else 10000
+    port = _parse_port(os.environ.get("PORT"), default=10000)
     app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
