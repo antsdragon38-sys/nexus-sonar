@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import math
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
 
 import numpy as np
@@ -18,6 +19,8 @@ from data_client import ajouter_indicateurs
 
 INTERVALLES = ["1h", "4h"]
 SORTIES = [(1.0, 1.5), (1.5, 2.5), (2.0, 2.0)]  # (stop, objectif) en multiples d'ATR
+MIN_TRADES_REGLAGE = 30
+MIN_TRADES_CONTROLE = 30
 
 REQUIRED_INDICATOR_COLS = {
     "time",
@@ -91,9 +94,10 @@ def _charger(symboles: List[str], jours: int, interval: str) -> Dict[str, pd.Dat
                 print(f"  {s} ignoré ({n_len} bougies)")
                 continue
             df = ajouter_indicateurs(df)
-            if df.empty or not REQUIRED_INDICATOR_COLS.issubset(df.columns):
+            if df is None or df.empty or not REQUIRED_INDICATOR_COLS.issubset(df.columns):
                 print(f"  {s} ignoré (indicateurs incomplets)")
                 continue
+            df = df.copy()
             df["symbole"] = s
             out[s] = df
         except Exception as exc:
@@ -102,8 +106,25 @@ def _charger(symboles: List[str], jours: int, interval: str) -> Dict[str, pd.Dat
 
 
 def _decouper(trades: List[Dict[str, Any]], coupe: pd.Timestamp) -> Tuple[List[float], List[float]]:
-    avant = [float(t["rendement"]) for t in trades if t.get("date") is not None and t["date"] < coupe and math.isfinite(float(t["rendement"]))]
-    apres = [float(t["rendement"]) for t in trades if t.get("date") is not None and t["date"] >= coupe and math.isfinite(float(t["rendement"]))]
+    avant: List[float] = []
+    apres: List[float] = []
+    for t in trades:
+        if not isinstance(t, dict):
+            continue
+        dt = t.get("date")
+        if dt is None or pd.isna(dt):
+            continue
+        try:
+            ts = pd.Timestamp(dt)
+            rend = float(t["rendement"])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(rend):
+            continue
+        if ts < coupe:
+            avant.append(rend)
+        else:
+            apres.append(rend)
     return avant, apres
 
 
@@ -118,8 +139,15 @@ def _safe_stat(res: Any, key: str, default: float = float("nan")) -> float:
     return num if math.isfinite(num) else default
 
 
-def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float, duree: int) -> None:
-    frais, glis = frais_pct / 100.0, glis_pct / 100.0
+def explorer(
+    jours: int,
+    symboles: List[str],
+    frais_pct: float,
+    glis_pct: float,
+    duree: int,
+    output_csv: Path = Path("explorateur_resultats.csv"),
+) -> None:
+    frais, glis = float(frais_pct) / 100.0, float(glis_pct) / 100.0
     lignes: List[Dict[str, Any]] = []
     nb_tests = 0
 
@@ -197,7 +225,10 @@ def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float,
         print("\nAucune donnée exploitable : rien à classer. Vérifie ta connexion.")
         return
 
-    lignes.sort(key=lambda r: (-9e9 if not math.isfinite(r["t_controle"]) else r["t_controle"]), reverse=True)
+    lignes.sort(
+        key=lambda r: (math.isfinite(r["t_controle"]), r["t_controle"] if math.isfinite(r["t_controle"]) else float("-inf")),
+        reverse=True,
+    )
     print(f"\n===== EXPLORATEUR : {nb_tests} variantes testées ({jours} j), classées sur la période de CONTRÔLE =====")
     for r in lignes[:12]:
         print(
@@ -210,7 +241,8 @@ def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float,
     retenues = [
         r
         for r in lignes
-        if r["n_controle"] >= 30
+        if r["n_reglage"] >= MIN_TRADES_REGLAGE
+        and r["n_controle"] >= MIN_TRADES_CONTROLE
         and math.isfinite(r["moy_reglage"])
         and math.isfinite(r["moy_controle"])
         and math.isfinite(r["t_controle"])
@@ -235,9 +267,12 @@ def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float,
             "relance dans quelques semaines avec de NOUVELLES données avant de t'y fier."
         )
 
+    output_path = Path(output_csv)
+    if output_path.parent and str(output_path.parent) not in ("", "."):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = list(lignes[0].keys())
-    with open("explorateur_resultats.csv", "w", newline="", encoding="utf-8") as f:
+    with output_path.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
         w.writeheader()
         w.writerows(lignes)
-    print("Export : explorateur_resultats.csv")
+    print(f"Export : {output_path}")
