@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -11,14 +12,16 @@ from config import TELEGRAM_CHAT_ID, TELEGRAM_TOKEN
 MAX_TEXT_LENGTH = 4096
 MAX_CAPTION_LENGTH = 1024
 USER_AGENT = "NexusSonar/1.0"
+TELEGRAM_API_BASE = "https://api.telegram.org"
 
 
 def _masquer_token(texte: str) -> str:
     """Supprime le token Telegram de toute chaîne susceptible d'être journalisée."""
     if not texte:
         return ""
-    if TELEGRAM_TOKEN:
-        return texte.replace(TELEGRAM_TOKEN, "<TELEGRAM_TOKEN>")
+    token = str(TELEGRAM_TOKEN or "")
+    if token:
+        return texte.replace(token, "<TELEGRAM_TOKEN>")
     return texte
 
 
@@ -26,7 +29,7 @@ def _detail(e: Exception) -> str:
     """Message d'erreur lisible et expurgé du token Telegram."""
     if isinstance(e, urllib.error.HTTPError):
         try:
-            corps = e.read()[:200].decode("utf-8", "replace")
+            corps = e.read(200).decode("utf-8", "replace")
             return _masquer_token(f"{e} - {corps}")
         except OSError:
             pass
@@ -35,23 +38,27 @@ def _detail(e: Exception) -> str:
 
 def _configuration_valide() -> bool:
     """Vérifie la présence d'une configuration Telegram non-placeholder."""
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+    token = str(TELEGRAM_TOKEN or "").strip()
+    chat_id = str(TELEGRAM_CHAT_ID or "").strip()
+    if not token or not chat_id:
         return False
-    if "TON_" in TELEGRAM_TOKEN or "TON_" in str(TELEGRAM_CHAT_ID):
+    if "TON_" in token or "TON_" in chat_id:
         return False
     return True
 
 
 def _tronquer_texte(texte: str, limite: int) -> str:
     """Tronque proprement un texte à la limite Telegram indiquée."""
+    if limite <= 0:
+        return ""
     if len(texte) <= limite:
         return texte
-    if limite <= 1:
-        return texte[:limite]
+    if limite == 1:
+        return "…"
     return texte[: limite - 1] + "…"
 
 
-def _extraire_octets_image(image_buffer: io.BytesIO) -> bytes:
+def _extraire_octets_image(image_buffer: io.BufferedIOBase | io.BytesIO) -> bytes:
     """Lit les octets d'un buffer image en repositionnant le curseur si possible."""
     if hasattr(image_buffer, "seek"):
         try:
@@ -59,22 +66,42 @@ def _extraire_octets_image(image_buffer: io.BytesIO) -> bytes:
         except (OSError, ValueError):
             pass
     donnees = image_buffer.read()
-    if not isinstance(donnees, (bytes, bytearray)):
+    if not isinstance(donnees, (bytes, bytearray, memoryview)):
         raise ValueError("image_buffer doit retourner des octets via read().")
     return bytes(donnees)
 
 
+def _reponse_telegram_ok(raw_body: bytes) -> bool:
+    """Valide le champ `ok` de la réponse JSON Telegram si disponible."""
+    if not raw_body:
+        return True
+    try:
+        parsed = json.loads(raw_body.decode("utf-8", "replace"))
+    except ValueError:
+        return True
+    if isinstance(parsed, dict) and "ok" in parsed:
+        return bool(parsed["ok"])
+    return True
+
+
 def envoyer_telegram(message: str) -> bool:
     """Envoie un message texte simple via l'API Telegram Bot."""
-    texte = _tronquer_texte(str(message), MAX_TEXT_LENGTH)
+    brut = "" if message is None else str(message)
+    texte = _tronquer_texte(brut, MAX_TEXT_LENGTH)
+    if not texte.strip():
+        print("⚠️ Telegram message vide : envoi annulé.")
+        return False
+
     if not _configuration_valide():
         print("[Telegram non configuré]\n" + texte.replace("<b>", "").replace("</b>", ""))
         return False
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    token = str(TELEGRAM_TOKEN).strip()
+    chat_id = str(TELEGRAM_CHAT_ID).strip()
+    url = f"{TELEGRAM_API_BASE}/bot{token}/sendMessage"
     payload = urllib.parse.urlencode(
         {
-            "chat_id": TELEGRAM_CHAT_ID,
+            "chat_id": chat_id,
             "text": texte,
             "parse_mode": "HTML",
         }
@@ -84,9 +111,16 @@ def envoyer_telegram(message: str) -> bool:
         req = urllib.request.Request(
             url,
             data=payload,
-            headers={"User-Agent": USER_AGENT},
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                "User-Agent": USER_AGENT,
+            },
         )
-        with urllib.request.urlopen(req, timeout=10):
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            corps = resp.read(4096)
+            if not _reponse_telegram_ok(corps):
+                print(f"⚠️ Telegram réponse invalide: {_masquer_token(corps.decode('utf-8', 'replace'))}")
+                return False
             return True
     except urllib.error.HTTPError as e:
         print(f"⚠️ Telegram HTTP échoué: {_detail(e)}")
@@ -96,9 +130,14 @@ def envoyer_telegram(message: str) -> bool:
         return False
 
 
-def envoyer_telegram_avec_image(message: str, image_buffer: io.BytesIO | None) -> bool:
+def envoyer_telegram_avec_image(
+    message: str,
+    image_buffer: io.BufferedIOBase | io.BytesIO | None,
+) -> bool:
     """Envoie une image avec légende (multipart/form-data) via l'API Telegram Bot."""
-    legende = _tronquer_texte(str(message), MAX_CAPTION_LENGTH)
+    brut = "" if message is None else str(message)
+    legende = _tronquer_texte(brut, MAX_CAPTION_LENGTH)
+
     if not _configuration_valide():
         print("[Telegram non configuré — image non envoyée]")
         return False
@@ -116,21 +155,24 @@ def envoyer_telegram_avec_image(message: str, image_buffer: io.BytesIO | None) -
         print("⚠️ Telegram buffer image vide : repli sur message texte.")
         return envoyer_telegram(legende)
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+    token = str(TELEGRAM_TOKEN).strip()
+    chat_id = str(TELEGRAM_CHAT_ID).strip()
+    url = f"{TELEGRAM_API_BASE}/bot{token}/sendPhoto"
     boundary = f"----SonarBoundary{uuid.uuid4().hex}"
     body = io.BytesIO()
 
     body.write(f"--{boundary}\r\n".encode("ascii"))
     body.write(b'Content-Disposition: form-data; name="chat_id"\r\n\r\n')
-    body.write(str(TELEGRAM_CHAT_ID).encode("utf-8") + b"\r\n")
+    body.write(chat_id.encode("utf-8") + b"\r\n")
 
-    body.write(f"--{boundary}\r\n".encode("ascii"))
-    body.write(b'Content-Disposition: form-data; name="caption"\r\n\r\n')
-    body.write(legende.encode("utf-8") + b"\r\n")
+    if legende.strip():
+        body.write(f"--{boundary}\r\n".encode("ascii"))
+        body.write(b'Content-Disposition: form-data; name="caption"\r\n\r\n')
+        body.write(legende.encode("utf-8") + b"\r\n")
 
-    body.write(f"--{boundary}\r\n".encode("ascii"))
-    body.write(b'Content-Disposition: form-data; name="parse_mode"\r\n\r\n')
-    body.write(b"HTML\r\n")
+        body.write(f"--{boundary}\r\n".encode("ascii"))
+        body.write(b'Content-Disposition: form-data; name="parse_mode"\r\n\r\n')
+        body.write(b"HTML\r\n")
 
     body.write(f"--{boundary}\r\n".encode("ascii"))
     body.write(b'Content-Disposition: form-data; name="photo"; filename="signal.png"\r\n')
@@ -147,7 +189,11 @@ def envoyer_telegram_avec_image(message: str, image_buffer: io.BytesIO | None) -
                 "User-Agent": USER_AGENT,
             },
         )
-        with urllib.request.urlopen(req, timeout=30):
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            corps = resp.read(4096)
+            if not _reponse_telegram_ok(corps):
+                print(f"⚠️ Telegram image réponse invalide: {_masquer_token(corps.decode('utf-8', 'replace'))}")
+                return False
             return True
     except urllib.error.HTTPError as e:
         print(f"⚠️ Telegram image HTTP échouée: {_detail(e)}")
