@@ -1,617 +1,364 @@
 from __future__ import annotations
 
 import json
-import logging
-import math
 import os
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from flask import Response, jsonify
-
-logger = logging.getLogger("nexus.app")
+from flask import Flask, jsonify, send_from_directory
 
 BASE_DIR = Path(__file__).resolve().parent
-DASHBOARD_CANDIDATES: tuple[Path, ...] = (
-    BASE_DIR / "dashboard.html",
-    BASE_DIR / "templates" / "dashboard.html",
-)
+DASHBOARD_FILE = BASE_DIR / "dashboard.html"
+
+BINANCE_URL = os.getenv("BINANCE_URL", "https://api.binance.com").rstrip("/")
+SONAR_AUTO_SCAN = os.getenv("SONAR_AUTO_SCAN", "1").strip() in ("1", "true", "yes", "on")
+SONAR_INTERVAL_SEC = max(10.0, float(os.getenv("SONAR_INTERVAL_SEC", "35")))
+SONAR_TIMEFRAME = os.getenv("SONAR_TIMEFRAME", "15m").strip()
+SONAR_VOL_RATIO_MIN = float(os.getenv("SONAR_VOL_RATIO_MIN", "1.8"))
+SONAR_RANGE_MAX_PCT = float(os.getenv("SONAR_RANGE_MAX_PCT", "4.5"))
+SONAR_ECLOSION_PREVIEW = os.getenv("SONAR_ECLOSION_PREVIEW", "0").strip() in ("1", "true", "yes", "on")
+_SYMBOL_COOLDOWN_SEC = max(60.0, float(os.getenv("SONAR_SYMBOL_COOLDOWN_SEC", "900")))
+_ALERT_COOLDOWN_SEC = max(30.0, float(os.getenv("SONAR_ALERT_COOLDOWN_SEC", "120")))
+
+DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 
 
-def _fallback_resolve_dashboard_path() -> Path | None:
-    for candidate in DASHBOARD_CANDIDATES:
-        if candidate.is_file():
-            return candidate
-    return None
+def parse_symbols(raw: str | None) -> list[str]:
+    if not raw:
+        return list(DEFAULT_SYMBOLS)
+    cleaned: list[str] = []
+    for item in raw.split(","):
+        sym = "".join(ch for ch in item.upper().strip() if ch.isalnum())
+        if sym and sym not in cleaned:
+            cleaned.append(sym)
+    return cleaned or list(DEFAULT_SYMBOLS)
 
 
-def _fallback_dashboard_html() -> str:
-    path = _fallback_resolve_dashboard_path()
-    if path is None:
-        return (
-            "<!doctype html><html lang='fr'><head><meta charset='utf-8'>"
-            "<title>Nexus Sonar</title></head><body><h1>Nexus Sonar</h1>"
-            "<p>dashboard.html introuvable dans sonar-corrige.</p></body></html>"
-        )
-    try:
-        content = path.read_text(encoding="utf-8")
-    except OSError:
-        logger.exception("Impossible de lire %s", path)
-        return (
-            "<!doctype html><html lang='fr'><head><meta charset='utf-8'>"
-            "<title>Nexus Sonar</title></head><body><h1>Nexus Sonar</h1>"
-            "<p>Erreur de lecture du tableau de bord.</p></body></html>"
-        )
-    if not content.strip():
-        return (
-            "<!doctype html><html lang='fr'><head><meta charset='utf-8'>"
-            "<title>Nexus Sonar</title></head><body><h1>Nexus Sonar</h1>"
-            "<p>dashboard.html est vide.</p></body></html>"
-        )
-    return content
+SONAR_SYMBOLS = parse_symbols(os.getenv("SONAR_SYMBOLS"))
+
+_STATE_LOCK = threading.Lock()
+_SYMBOL_COOLDOWNS: dict[str, float] = {}
+_LAST_WARN_TS: dict[str, float] = {}
+_LAST_ALERT_STATE: dict[str, tuple[str, float]] = {}
+
+ETAT: dict[str, Any] = {
+    "scan_status": "Initialisation",
+    "regime": "NEUTRE",
+    "score_norm": None,
+    "age_sec": None,
+    "last_scan_ts": None,
+    "snapshot": {
+        "status": "Initialisation",
+        "symbol": SONAR_SYMBOLS[0],
+        "timeframe": SONAR_TIMEFRAME,
+        "regime": "NEUTRE",
+        "score_norm": None,
+        "age_sec": None,
+        "last_scan_ts": None,
+    },
+    "eclosion": {},
+    "eclosions": [],
+    "logs": [],
+    "marche": [],
+}
 
 
-try:
-    from dashboard import app as _dashboard_app
-except ImportError as exc:
-    raise RuntimeError("Impossible d'importer 'app' depuis dashboard.py") from exc
-
-app = _dashboard_app
-
-try:
-    from dashboard import ETAT as _etat
-except ImportError:
-    _etat = {
-        "signaux": [],
-        "marche": [],
-        "logs": [],
-        "scan_status": "Initialisation...",
-    }
-
-ETAT: Any = _etat
-
-try:
-    from dashboard import _ETAT_LOCK as _state_lock
-except ImportError:
-    _state_lock = threading.RLock()
-
-STATE_LOCK = _state_lock
-
-try:
-    from dashboard import resolve_dashboard_path as _resolve_dashboard_path
-except ImportError:
-    _resolve_dashboard_path = _fallback_resolve_dashboard_path
-
-try:
-    from dashboard import get_dashboard_html as _get_dashboard_html
-except ImportError:
-    _get_dashboard_html = _fallback_dashboard_html
+def append_log(message: str) -> None:
+    stamp = time.strftime("%H:%M:%S UTC", time.gmtime())
+    line = f"[{stamp}] {message}"
+    with _STATE_LOCK:
+        logs = ETAT.setdefault("logs", [])
+        logs.append(line)
+        if len(logs) > 200:
+            del logs[:-200]
 
 
-def _sanitize_json_value(value: Any) -> Any:
-    """Assure une sérialisation JSON sûre sans lever d'erreur sur types exotiques."""
-    if value is None or isinstance(value, (bool, str, int)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json_value(item) for item in value]
-    try:
-        json.dumps(value)
-        return value
-    except (TypeError, ValueError):
-        return str(value)
+def throttled_warning(key: str, message: str, min_interval_sec: float = 300.0) -> None:
+    now = time.time()
+    with _STATE_LOCK:
+        prev = _LAST_WARN_TS.get(key, 0.0)
+        if (now - prev) < min_interval_sec:
+            return
+        _LAST_WARN_TS[key] = now
+    append_log(f"WARN {message}")
 
 
-def _has_rule(rule_path: str) -> bool:
-    return any(rule.rule == rule_path for rule in app.url_map.iter_rules())
+def should_emit_alert(symbol: str, phase: str, now_ts: float | None = None) -> bool:
+    now = time.time() if now_ts is None else now_ts
+    sym = (symbol or "").upper().strip()
+    ph = (phase or "NEUTRE").upper().strip()
+    if not sym or ph == "NEUTRE":
+        return False
 
-
-if not _has_rule("/"):
-
-    @app.get("/")
-    def index() -> Response:
-        return Response(_get_dashboard_html(), mimetype="text/html; charset=utf-8")
-
-
-if not _has_rule("/healthz"):
-
-    @app.get("/healthz")
-    def healthz():
-        resolved = _resolve_dashboard_path()
-        return jsonify(
-            {
-                "status": "ok",
-                "dashboard_present": resolved is not None,
-                "dashboard_file": resolved.name if resolved else None,
-            }
-        ), 200
-
-
-if not _has_rule("/favicon.ico"):
-
-    @app.get("/favicon.ico")
-    def favicon():
-        return ("", 204)
-
-
-if not _has_rule("/api/etat"):
-
-    @app.get("/api/etat")
-    def api_etat():
-        with STATE_LOCK:
-            payload = ETAT if isinstance(ETAT, dict) else {}
-            snapshot = _sanitize_json_value(payload.get("snapshot"))
-            signaux = _sanitize_json_value(list(payload.get("signaux", [])))
-            marche = _sanitize_json_value(list(payload.get("marche", [])))
-            logs = _sanitize_json_value(list(payload.get("logs", [])))
-            status = str(payload.get("scan_status", "Initialisation..."))
-            eclosion = _sanitize_json_value(payload.get("eclosion"))
-            eclosions = _sanitize_json_value(list(payload.get("eclosions", [])))
-        return jsonify(
-            {
-                "scan_status": status,
-                "signaux": signaux,
-                "marche": marche,
-                "logs": logs,
-                "snapshot": snapshot,
-                "eclosion": eclosion,
-                "eclosions": eclosions,
-            }
-        ), 200
-
-
-def _parse_port(raw: str | None, default: int = 10000) -> int:
-    if raw is None or not raw.strip():
-        return default
-    try:
-        port = int(raw.strip())
-    except ValueError:
-        return default
-    return port if 1 <= port <= 65535 else default
-
-
-def _parse_float_env(name: str, default: float, min_val: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        val = float(raw.strip())
-    except ValueError:
-        return default
-    return val if math.isfinite(val) and val >= min_val else default
-
-
-def _parse_bool_env(name: str, default: bool = False) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _auto_scan_enabled() -> bool:
-    return _parse_bool_env("SONAR_AUTO_SCAN", default=False)
-
-
-def _to_finite_float(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return None
-    return num if math.isfinite(num) else None
-
-
-def _append_diag_log(message: str) -> None:
-    with STATE_LOCK:
-        if isinstance(ETAT, dict):
-            logs = list(ETAT.get("logs", []))
-            logs.append(message)
-            ETAT["logs"] = logs[-100:]
-
-
-_SYMBOL_COOLDOWN_SEC = 900.0
-_symbol_cooldown_until: dict[str, float] = {}
-_symbol_last_logged_at: dict[str, float] = {}
-_symbol_guard_lock = threading.Lock()
-
-
-def _is_symbol_in_cooldown(symbol: str, now: float) -> bool:
-    with _symbol_guard_lock:
-        until = _symbol_cooldown_until.get(symbol, 0.0)
-        if now < until:
+    with _STATE_LOCK:
+        prev = _LAST_ALERT_STATE.get(sym)
+        if prev is None:
+            _LAST_ALERT_STATE[sym] = (ph, now)
             return True
-        _symbol_cooldown_until.pop(symbol, None)
+        prev_phase, prev_ts = prev
+        if ph != prev_phase or (now - prev_ts) >= _ALERT_COOLDOWN_SEC:
+            _LAST_ALERT_STATE[sym] = (ph, now)
+            return True
         return False
 
 
-def _set_symbol_cooldown(symbol: str, now: float, cooldown_sec: float = _SYMBOL_COOLDOWN_SEC) -> None:
-    with _symbol_guard_lock:
-        _symbol_cooldown_until[symbol] = now + cooldown_sec
+def fetch_klines(symbol: str, interval: str = "15m", limit: int = 40) -> list[dict[str, float]]:
+    now = time.time()
+    with _STATE_LOCK:
+        cooldown_until = _SYMBOL_COOLDOWNS.get(symbol, 0.0)
+        if now < cooldown_until:
+            return []
+
+    url = f"{BINANCE_URL}/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
+    req = urllib.request.Request(url, headers={"User-Agent": "nexus-sonar/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            with _STATE_LOCK:
+                _SYMBOL_COOLDOWNS[symbol] = now + _SYMBOL_COOLDOWN_SEC
+            throttled_warning(
+                f"400_{symbol}",
+                f"Binance HTTP 400 sur {symbol} (cooldown {int(_SYMBOL_COOLDOWN_SEC)}s)",
+                min_interval_sec=_SYMBOL_COOLDOWN_SEC,
+            )
+            return []
+        throttled_warning(f"http_{symbol}_{exc.code}", f"Binance HTTP {exc.code} sur {symbol}", 120.0)
+        return []
+    except Exception as exc:
+        throttled_warning(f"net_{symbol}", f"Erreur réseau Binance sur {symbol}: {exc}", 120.0)
+        return []
+
+    candles: list[dict[str, float]] = []
+    if not isinstance(raw, list):
+        return candles
+    for row in raw:
+        if not isinstance(row, list) or len(row) < 6:
+            continue
+        try:
+            candles.append(
+                {
+                    "open": float(row[1]),
+                    "high": float(row[2]),
+                    "low": float(row[3]),
+                    "close": float(row[4]),
+                    "volume": float(row[5]),
+                }
+            )
+        except (TypeError, ValueError):
+            continue
+    return candles
 
 
-def _log_symbol_warning_throttled(
-    symbol: str, message: str, now: float, min_interval_sec: float = 900.0
-) -> None:
-    with _symbol_guard_lock:
-        last_at = _symbol_last_logged_at.get(symbol, 0.0)
-        if now - last_at < min_interval_sec:
-            return
-        _symbol_last_logged_at[symbol] = now
-    logger.warning(message)
-
-
-def _compute_ema(values: list[float], period: int) -> float:
-    """Calcule une EMA sans dépendance externe."""
-    alpha = 2.0 / (period + 1.0)
-    ema = values[0]
-    for v in values[1:]:
-        ema = alpha * v + (1.0 - alpha) * ema
-    return ema
-
-
-def _compute_eclosion_metrics(
-    series: list[dict[str, Any]],
-    vol_ratio_min: float = 1.8,
-    range_max_pct: float = 3.5,
-) -> tuple[float | None, float | None, dict[str, Any]]:
-    """
-    Calcule trend_norm, momentum_norm et les métriques d'éclosion (squeeze, volume_ratio,
-    breakout_pct, phase, risk_flag, score_eclosion) à partir d'une série OHLCV.
-    """
-    closes = [c for item in series if (c := _to_finite_float(item.get("close"))) is not None]
-    highs = [h for item in series if (h := _to_finite_float(item.get("high"))) is not None]
-    lows = [l for item in series if (l := _to_finite_float(item.get("low"))) is not None]
-    volumes = [v for item in series if (v := _to_finite_float(item.get("volume"))) is not None]
-
-    if len(closes) < 12:
-        return None, None, {"phase": "INSUFFISANT", "risk_flag": "DATA_GAP"}
+def analyze_symbol(symbol: str, candles: list[dict[str, float]]) -> dict[str, Any]:
+    closes = [c["close"] for c in candles]
+    highs = [c["high"] for c in candles]
+    lows = [c["low"] for c in candles]
+    vols = [c["volume"] for c in candles]
 
     last_close = closes[-1]
-    if last_close <= 0.0:
-        return None, None, {"phase": "INVALID_PRICE", "risk_flag": "DATA_GAP"}
+    prev_close = closes[-2] if len(closes) >= 2 else last_close
+    delta_pct = ((last_close - prev_close) / prev_close * 100.0) if prev_close else 0.0
 
-    ema_fast = _compute_ema(closes[-min(len(closes), 12) :], period=12)
-    ema_slow = _compute_ema(closes[-min(len(closes), 36) :], period=36)
-    trend_raw = (ema_fast - ema_slow) / ema_slow if ema_slow > 0.0 else 0.0
+    window_high = max(highs[-20:])
+    window_low = min(lows[-20:])
+    range_pct = ((window_high - window_low) / window_low * 100.0) if window_low else 0.0
 
-    mom_lookback = min(len(closes) - 1, 6)
-    mom_base = closes[-1 - mom_lookback]
-    mom_raw = (last_close - mom_base) / mom_base if mom_base > 0.0 else 0.0
+    avg_vol = (sum(vols[-21:-1]) / max(1, len(vols[-21:-1]))) if len(vols) > 1 else (vols[-1] or 1.0)
+    vol_ratio = (vols[-1] / avg_vol) if avg_vol > 0 else 1.0
 
-    window_highs = highs[-20:] if len(highs) >= 20 else highs
-    window_lows = lows[-20:] if len(lows) >= 20 else lows
-    range_pct = 0.0
-    if window_highs and window_lows and len(window_highs) == len(window_lows):
-        max_h = max(window_highs)
-        min_l = min(window_lows)
-        if min_l > 0.0:
-            range_pct = (max_h - min_l) / min_l
+    base_slice = closes[-10:]
+    mean_c = sum(base_slice) / len(base_slice)
+    std_c = (sum((x - mean_c) ** 2 for x in base_slice) / len(base_slice)) ** 0.5
+    score_norm = max(-1.0, min(1.0, (last_close - mean_c) / (std_c * 2.0))) if std_c > 1e-9 else 0.0
 
-    prior_high = max(closes[-21:-1]) if len(closes) > 20 else max(closes[:-1])
-    prior_low = min(closes[-21:-1]) if len(closes) > 20 else min(closes[:-1])
-    breakout_up = last_close > prior_high if prior_high > 0.0 else False
-    breakdown_dn = last_close < prior_low if prior_low > 0.0 else False
+    vol_ok = vol_ratio >= SONAR_VOL_RATIO_MIN
+    range_ok = range_pct <= SONAR_RANGE_MAX_PCT
 
-    vol_ratio = 1.0
-    if len(volumes) >= 20:
-        vol_avg = sum(volumes[-21:-1]) / 20.0
-        if vol_avg > 0.0:
-            vol_ratio = volumes[-1] / vol_avg
-
-    range_pct_display = round(range_pct * 100.0, 2)
-    squeeze_active = range_pct_display < range_max_pct
-    volume_spike = vol_ratio >= vol_ratio_min
-
-    if breakout_up and volume_spike:
-        phase = "ECLOSION_HAUSS"
-    elif breakdown_dn and volume_spike:
-        phase = "ECLOSION_BAISS"
-    elif squeeze_active and vol_ratio >= 1.25:
-        phase = "PRE_ECLOSION"
-    elif squeeze_active:
-        phase = "COMPRESSION"
-    else:
-        phase = "ACTIF"
-
+    phase = "NEUTRE"
     risk_flag = "OK"
-    if len(volumes) >= 5 and sum(volumes[-5:]) <= 0.0:
-        risk_flag = "LOW_LIQUIDITY"
-    elif abs(mom_raw) > 0.15 and not volume_spike:
-        risk_flag = "LOW_VOLUME_SPIKE"
+    if range_pct > SONAR_RANGE_MAX_PCT * 1.35:
+        risk_flag = "EXTENSION"
 
-    boost = 1.25 if volume_spike else 1.0
-    trend_norm = max(-1.0, min(1.0, trend_raw * 40.0))
-    momentum_norm = max(-1.0, min(1.0, mom_raw * 30.0 * boost))
+    if vol_ok and delta_pct >= 0.4 and (range_ok or SONAR_ECLOSION_PREVIEW):
+        phase = "ECLOSION_HAUSS"
+    elif vol_ok and delta_pct <= -0.4 and (range_ok or SONAR_ECLOSION_PREVIEW):
+        phase = "ECLOSION_BAISS"
+    elif vol_ratio >= SONAR_VOL_RATIO_MIN * 0.8 and range_ok:
+        phase = "PRE_ECLOSION"
 
-    score_eclosion = min(1.0, max(0.0, (vol_ratio / max(vol_ratio_min, 0.1)) * 0.6 + (0.4 if squeeze_active else 0.0)))
+    score_eclosion = round(min(100.0, max(0.0, (vol_ratio * 22.0) + abs(delta_pct) * 14.0)), 2)
 
-    telemetry = {
+    return {
+        "symbol": symbol,
+        "timeframe": SONAR_TIMEFRAME,
+        "close": round(last_close, 6),
+        "delta_pct": round(delta_pct, 3),
+        "vol_ratio": round(vol_ratio, 2),
+        "range_pct": round(range_pct, 2),
+        "score_norm": round(score_norm, 4),
+        "score_eclosion": score_eclosion,
         "phase": phase,
         "risk_flag": risk_flag,
-        "range_pct": range_pct_display,
-        "vol_ratio": round(vol_ratio, 2),
-        "score_eclosion": round(score_eclosion, 3),
-        "squeeze": squeeze_active,
-        "breakout_up": breakout_up,
-        "breakdown_dn": breakdown_dn,
     }
-    return round(trend_norm, 4), round(momentum_norm, 4), telemetry
 
 
-def _build_binance_endpoints(query: str) -> tuple[str, ...]:
-    base_raw = os.environ.get("BINANCE_URL", "").strip().rstrip("/")
-    endpoints: list[str] = []
-    if base_raw:
-        if base_raw.endswith("/api/v3/klines"):
-            endpoints.append(f"{base_raw}?{query}")
-        elif base_raw.endswith("/api/v3"):
-            endpoints.append(f"{base_raw}/klines?{query}")
-        else:
-            endpoints.append(f"{base_raw}/api/v3/klines?{query}")
-    for fallback_base in ("https://api.binance.com", "https://data-api.binance.vision"):
-        candidate = f"{fallback_base}/api/v3/klines?{query}"
-        if candidate not in endpoints:
-            endpoints.append(candidate)
-    return tuple(endpoints)
+def run_scan_cycle() -> None:
+    results: list[dict[str, Any]] = []
+    for sym in SONAR_SYMBOLS:
+        candles = fetch_klines(sym, interval=SONAR_TIMEFRAME, limit=40)
+        if len(candles) < 12:
+            continue
+        item = analyze_symbol(sym, candles)
+        results.append(item)
 
+        if item["phase"].startswith("ECLOSION_") and should_emit_alert(sym, item["phase"]):
+            append_log(
+                f"ALERTE {item['phase']} sur {sym} "
+                f"(vol_ratio={item['vol_ratio']}x, range={item['range_pct']}%)"
+            )
 
-def _fetch_binance_klines(
-    symbol: str,
-    timeframe: str,
-    limit: int = 80,
-    timeout_sec: float = 8.0,
-) -> list[dict[str, Any]]:
-    """Récupère les bougies publiques Binance Spot avec cooldown sur 400 et repli réseau."""
-    norm_symbol = symbol.strip().upper()
-    if not norm_symbol:
-        raise ValueError("Symbole Binance vide.")
+    results.sort(key=lambda r: float(r.get("score_eclosion", 0.0)), reverse=True)
+    now_ts = time.time()
 
-    now = time.monotonic()
-    if _is_symbol_in_cooldown(norm_symbol, now):
-        raise RuntimeError(f"Symbole {norm_symbol} en cooldown après rejet 400.")
+    with _STATE_LOCK:
+        leader = results[0] if results else {}
+        primary = next((r for r in results if r["symbol"] == SONAR_SYMBOLS[0]), leader)
+        score_norm = primary.get("score_norm") if primary else None
+        regime = primary.get("phase", "NEUTRE") if primary else "NEUTRE"
 
-    query = urllib.parse.urlencode(
-        {
-            "symbol": norm_symbol,
-            "interval": timeframe,
-            "limit": max(20, min(limit, 200)),
+        ETAT["scan_status"] = "Actif" if results else "Dégradé"
+        ETAT["regime"] = regime
+        ETAT["score_norm"] = score_norm
+        ETAT["last_scan_ts"] = now_ts
+        ETAT["age_sec"] = 0
+        ETAT["eclosion"] = dict(leader) if leader else {}
+        ETAT["eclosions"] = results
+        ETAT["snapshot"] = {
+            "status": ETAT["scan_status"],
+            "symbol": primary.get("symbol", SONAR_SYMBOLS[0]) if primary else SONAR_SYMBOLS[0],
+            "timeframe": SONAR_TIMEFRAME,
+            "regime": regime,
+            "score_norm": score_norm,
+            "age_sec": 0,
+            "last_scan_ts": now_ts,
         }
-    )
-    endpoints = _build_binance_endpoints(query)
+        if primary:
+            series = list(ETAT.get("marche") or [])
+            series.append({"ts": int(now_ts), "close": primary["close"], "score_norm": score_norm})
+            ETAT["marche"] = series[-80:]
 
-    last_error: Exception | None = None
-    all_http_400 = True
-
-    for url in endpoints:
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "NexusSonar/1.3 (+https://mon-sonar-1.onrender.com)"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-                raw_body = resp.read().decode("utf-8")
-            rows = json.loads(raw_body)
-            if not isinstance(rows, list) or not rows:
-                all_http_400 = False
-                continue
-            series: list[dict[str, Any]] = []
-            for row in rows:
-                if not isinstance(row, list) or len(row) < 6:
-                    continue
-                open_price = _to_finite_float(row[1])
-                high_price = _to_finite_float(row[2])
-                low_price = _to_finite_float(row[3])
-                close_price = _to_finite_float(row[4])
-                volume = _to_finite_float(row[5])
-                if close_price is None:
-                    continue
-                series.append(
-                    {
-                        "timestamp": int(row[0]) if _to_finite_float(row[0]) is not None else 0,
-                        "open": open_price,
-                        "high": high_price,
-                        "low": low_price,
-                        "close": close_price,
-                        "volume": volume if volume is not None else 0.0,
-                    }
-                )
-            if series:
-                return series
-            all_http_400 = False
-        except urllib.error.HTTPError as exc:
-            last_error = exc
-            if exc.code != 400:
-                all_http_400 = False
-            _log_symbol_warning_throttled(
-                norm_symbol,
-                f"Échec récupération klines sur {url} : HTTP {exc.code}",
-                now,
-            )
-        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
-            last_error = exc
-            all_http_400 = False
-            _log_symbol_warning_throttled(
-                norm_symbol,
-                f"Échec récupération klines sur {url} : {type(exc).__name__}",
-                now,
-            )
-
-    if all_http_400 and last_error is not None:
-        _set_symbol_cooldown(norm_symbol, now)
-        _append_diag_log(
-            f"eclosion: symbole {norm_symbol} ignoré {int(_SYMBOL_COOLDOWN_SEC)}s (HTTP 400 Binance)"
+    if results:
+        primary_item = next((r for r in results if r["symbol"] == SONAR_SYMBOLS[0]), results[0])
+        append_log(
+            f"{primary_item['symbol']} {primary_item['phase']} "
+            f"({primary_item['score_norm'] if primary_item['score_norm'] is not None else '-'})"
         )
 
-    if last_error is not None:
-        raise RuntimeError(f"Source Binance indisponible pour {norm_symbol}: {last_error}") from last_error
-    return []
 
+def build_etat_payload(etat: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
+    now = time.time() if now_ts is None else now_ts
+    with _STATE_LOCK:
+        safe_etat = dict(etat)
+        snap = dict(safe_etat.get("snapshot") or {})
+        eclosions_raw = safe_etat.get("eclosions")
+        eclosions = (
+            [dict(item) for item in eclosions_raw if isinstance(item, dict)]
+            if isinstance(eclosions_raw, list)
+            else []
+        )
+        logs_raw = safe_etat.get("logs")
+        logs = [str(line) for line in logs_raw[-60:]] if isinstance(logs_raw, list) else []
+        marche_raw = safe_etat.get("marche")
+        marche = list(marche_raw) if isinstance(marche_raw, list) else []
 
-def _build_fetch_metrics() -> Callable[[], tuple[str, str, float | None, float | None, list[dict[str, Any]]]]:
-    """Construit un fournisseur de métriques d'éclosion compatible avec LiveScanner.fetch_metrics."""
-    raw_symbols = os.environ.get("SONAR_SYMBOLS", "").strip()
-    if raw_symbols:
-        symbols = [s.strip().upper() for s in raw_symbols.split(",") if s.strip()]
+    leader = safe_etat.get("eclosion")
+    if not isinstance(leader, dict) or not leader.get("symbol"):
+        leader = eclosions[0] if eclosions else {}
+
+    last_scan_ts = safe_etat.get("last_scan_ts") or snap.get("last_scan_ts")
+    if isinstance(last_scan_ts, (int, float)) and last_scan_ts > 0:
+        age_sec = max(0, int(now - last_scan_ts))
     else:
-        single = (os.environ.get("SONAR_SYMBOL", "BTCUSDT").strip() or "BTCUSDT").upper()
-        symbols = [single]
+        raw_age = snap.get("age_sec", safe_etat.get("age_sec"))
+        age_sec = int(raw_age) if isinstance(raw_age, (int, float)) else None
 
-    timeframe = os.environ.get("SONAR_TIMEFRAME", "15m").strip() or "15m"
-    timeout_sec = _parse_float_env("SONAR_HTTP_TIMEOUT_SEC", default=8.0, min_val=2.0)
-    vol_ratio_min = _parse_float_env("SONAR_VOL_RATIO_MIN", default=1.8, min_val=1.0)
-    range_max_pct = _parse_float_env("SONAR_RANGE_MAX_PCT", default=3.5, min_val=0.2)
-    preview_mode = _parse_bool_env("SONAR_ECLOSION_PREVIEW", default=False)
+    score_norm = (
+        snap.get("score_norm")
+        if snap.get("score_norm") is not None
+        else safe_etat.get("score_norm", safe_etat.get("trend_norm"))
+    )
+    regime = snap.get("regime") or leader.get("phase") or safe_etat.get("regime") or "NEUTRE"
+    snap["score_norm"] = score_norm
+    snap["age_sec"] = age_sec
+    snap["regime"] = regime
 
-    def _market_fetch_metrics() -> tuple[str, str, float | None, float | None, list[dict[str, Any]]]:
-        candidates: list[tuple[float, str, float | None, float | None, list[dict[str, Any]], dict[str, Any]]] = []
-        last_err: Exception | None = None
-        now = time.monotonic()
-
-        for symbol in symbols:
-            if _is_symbol_in_cooldown(symbol, now):
-                continue
-            try:
-                series = _fetch_binance_klines(
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    limit=80,
-                    timeout_sec=timeout_sec,
-                )
-                trend_norm, momentum_norm, telemetry = _compute_eclosion_metrics(
-                    series,
-                    vol_ratio_min=vol_ratio_min,
-                    range_max_pct=range_max_pct,
-                )
-                if trend_norm is None or momentum_norm is None:
-                    _append_diag_log(f"eclosion: série insuffisante pour {symbol} ({telemetry.get('phase')})")
-                    continue
-
-                intensity = abs(trend_norm) * 0.4 + abs(momentum_norm) * 0.6
-                phase = telemetry.get("phase")
-                if phase in {"ECLOSION_HAUSS", "ECLOSION_BAISS"}:
-                    intensity += 0.5
-                elif phase == "PRE_ECLOSION":
-                    intensity += 0.2
-                if telemetry.get("risk_flag") == "LOW_LIQUIDITY":
-                    intensity -= 0.5
-
-                candidates.append((intensity, symbol, trend_norm, momentum_norm, series, telemetry))
-            except Exception as exc:
-                last_err = exc
-
-        if candidates:
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            _, chosen_symbol, trend_norm, momentum_norm, series, telemetry = candidates[0]
-            ranking = [
-                {"symbol": sym, "timeframe": timeframe, **tel}
-                for _, sym, _, _, _, tel in candidates
-            ]
-            with STATE_LOCK:
-                if isinstance(ETAT, dict):
-                    ETAT["eclosion"] = {"symbol": chosen_symbol, "timeframe": timeframe, **telemetry}
-                    ETAT["eclosions"] = ranking
-
-            phase = telemetry.get("phase")
-            if phase in {"ECLOSION_HAUSS", "ECLOSION_BAISS"}:
-                _append_diag_log(
-                    f"ALERTE {phase} sur {chosen_symbol} "
-                    f"(vol_ratio={telemetry['vol_ratio']}x, range={telemetry['range_pct']}%)"
-                )
-            elif preview_mode and phase == "PRE_ECLOSION":
-                _append_diag_log(
-                    f"RADAR PRE_ECLOSION sur {chosen_symbol} "
-                    f"(vol_ratio={telemetry['vol_ratio']}x, range={telemetry['range_pct']}%)"
-                )
-            return (chosen_symbol, timeframe, trend_norm, momentum_norm, series)
-
-        fallback_symbol = symbols[0]
-        if last_err is not None:
-            _log_symbol_warning_throttled(
-                "__all__",
-                f"eclosion: aucune source valide ({type(last_err).__name__})",
-                now,
-                min_interval_sec=300.0,
-            )
-        with STATE_LOCK:
-            marche_raw = ETAT.get("marche", []) if isinstance(ETAT, dict) else []
-            series_fallback = [dict(item) for item in marche_raw if isinstance(item, dict)][-120:]
-            trend_val = _to_finite_float(ETAT.get("trend_norm") if isinstance(ETAT, dict) else None)
-            mom_val = _to_finite_float(ETAT.get("momentum_norm") if isinstance(ETAT, dict) else None)
-        return (fallback_symbol, timeframe, trend_val, mom_val, series_fallback)
-
-    return _market_fetch_metrics
+    return {
+        "scan_status": safe_etat.get("scan_status") or ("Actif" if eclosions or snap else "En attente"),
+        "regime": regime,
+        "score_norm": score_norm,
+        "age_sec": age_sec,
+        "snapshot": snap,
+        "eclosion": leader,
+        "eclosions": eclosions,
+        "logs": logs,
+        "marche": marche,
+    }
 
 
-_scanner_instance: Any = None
-_scanner_guard = threading.Lock()
-
-
-def ensure_live_scanner_started() -> bool:
-    """Démarre LiveScanner une seule fois en arrière-plan si SONAR_AUTO_SCAN est actif."""
-    if not _auto_scan_enabled():
-        logger.info("SONAR_AUTO_SCAN inactif ; démarrage automatique du scanner ignoré.")
-        return False
-
-    global _scanner_instance
-    with _scanner_guard:
-        if _scanner_instance is not None and getattr(_scanner_instance, "is_running", lambda: False)():
-            return True
-
+def _scanner_loop() -> None:
+    while True:
         try:
-            from live_scanner import LiveScanner
-        except ImportError:
-            logger.warning("LiveScanner indisponible ; démarrage automatique ignoré.")
-            return False
-
-        interval_sec = _parse_float_env("SONAR_SCAN_INTERVAL_SEC", default=30.0, min_val=5.0)
-        max_age_sec = _parse_float_env("SONAR_MAX_AGE_SEC", default=120.0, min_val=10.0)
-        fetch_metrics = _build_fetch_metrics()
-
-        scanner = LiveScanner(
-            etat=ETAT,
-            fetch_metrics=fetch_metrics,
-            interval_sec=interval_sec,
-            max_age_sec=max_age_sec,
-            state_lock=STATE_LOCK,
-        )
-        scanner.start()
-        _scanner_instance = scanner
-        logger.info(
-            "LiveScanner démarré (interval=%.1fs, max_age=%.1fs).",
-            interval_sec,
-            max_age_sec,
-        )
-        return True
+            run_scan_cycle()
+        except Exception as exc:
+            throttled_warning("loop_err", f"Erreur boucle scan: {exc}", 60.0)
+        time.sleep(SONAR_INTERVAL_SEC)
 
 
-def _ensure_dashboard_present() -> None:
-    resolved = _resolve_dashboard_path()
-    if resolved is None:
-        msg = f"WARN: dashboard.html introuvable ({BASE_DIR / 'dashboard.html'})"
-        with STATE_LOCK:
-            if isinstance(ETAT, dict):
-                logs = ETAT.get("logs")
-                if hasattr(logs, "append"):
-                    logs.append(msg)
-                    return
-        logger.warning(msg)
+_THREAD_STARTED = False
+_THREAD_LOCK = threading.Lock()
 
 
-def get_app():
-    return app
+def ensure_background_scanner() -> None:
+    global _THREAD_STARTED
+    if not SONAR_AUTO_SCAN:
+        return
+    with _THREAD_LOCK:
+        if _THREAD_STARTED:
+            return
+        worker = threading.Thread(target=_scanner_loop, name="sonar-scanner", daemon=True)
+        worker.start()
+        _THREAD_STARTED = True
 
+
+app = Flask(__name__, static_folder=str(BASE_DIR))
+
+
+@app.route("/", methods=["GET", "HEAD"])
+def index() -> Any:
+    ensure_background_scanner()
+    return send_from_directory(str(BASE_DIR), "dashboard.html")
+
+
+@app.get("/api/etat")
+def api_etat() -> Any:
+    ensure_background_scanner()
+    payload = build_etat_payload(ETAT)
+    return jsonify(payload), 200
+
+
+@app.get("/healthz")
+def healthz() -> Any:
+    return jsonify({"ok": True, "symbols": SONAR_SYMBOLS}), 200
+
+
+ensure_background_scanner()
 
 if __name__ == "__main__":
-    _ensure_dashboard_present()
-    ensure_live_scanner_started()
-    port = _parse_port(os.environ.get("PORT"), default=10000)
-    app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
+    port = int(os.getenv("PORT", "10000"))
+    app.run(host="0.0.0.0", port=port, debug=False)
