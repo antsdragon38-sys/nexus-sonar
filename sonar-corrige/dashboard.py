@@ -1,17 +1,53 @@
 from __future__ import annotations
 
+import importlib
 import os
 from pathlib import Path
-from typing import Iterable, Optional, Union
+import threading
+from typing import Any, Callable, Iterable, Optional, Union
 
 from flask import Flask, Response, jsonify
 
 app = Flask(__name__)
 
-ETAT: dict[str, object] = {
+ETAT: dict[str, Any] = {
     "status": "running",
+    "scan_status": "Initialisation",
     "logs": [],
 }
+
+_SCANNER_HOOK_LOCK = threading.Lock()
+_SCANNER_HOOK_STARTED = False
+
+
+def _load_scanner_module() -> Any | None:
+    try:
+        return importlib.import_module("dashboard")
+    except Exception:
+        return None
+
+
+def _ensure_scanner_started() -> None:
+    global _SCANNER_HOOK_STARTED
+    mod = _load_scanner_module()
+    if mod is None:
+        return
+
+    ensure_fn: Callable[[], None] | None = getattr(mod, "ensure_background_scanner", None)
+    if callable(ensure_fn):
+        ensure_fn()
+        return
+
+    run_fn: Callable[[], None] | None = getattr(mod, "run_scan_cycle", None)
+    if not callable(run_fn):
+        return
+
+    with _SCANNER_HOOK_LOCK:
+        if _SCANNER_HOOK_STARTED:
+            return
+        thread = threading.Thread(target=run_fn, name="sonar-fallback-scan", daemon=True)
+        thread.start()
+        _SCANNER_HOOK_STARTED = True
 
 
 def _is_valid_path_token(value: str) -> bool:
@@ -101,11 +137,21 @@ def get_dashboard_html() -> str:
 
 @app.get("/")
 def index() -> Response:
+    _ensure_scanner_started()
     return Response(get_dashboard_html(), mimetype="text/html; charset=utf-8")
 
 
 @app.get("/api/etat")
 def api_etat() -> Response:
+    _ensure_scanner_started()
+    mod = _load_scanner_module()
+    if mod is not None:
+        remote_etat = getattr(mod, "ETAT", None)
+        build_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = getattr(mod, "build_etat_payload", None)
+        if isinstance(remote_etat, dict) and callable(build_fn):
+            return jsonify(build_fn(remote_etat))
+        if isinstance(remote_etat, dict):
+            return jsonify(remote_etat)
     return jsonify(ETAT)
 
 
@@ -116,7 +162,32 @@ def favicon() -> Response:
 
 @app.get("/healthz")
 def healthz() -> tuple[Response, int]:
-    return jsonify({"status": "ok", "dashboard_present": resolve_dashboard_path() is not None}), 200
+    _ensure_scanner_started()
+    mod = _load_scanner_module()
+    extra: dict[str, Any] = {}
+    if mod is not None:
+        symbols = getattr(mod, "SONAR_SYMBOLS", None)
+        cache = getattr(mod, "_SYMBOL_RESULTS", None)
+        etat_remote = getattr(mod, "ETAT", None)
+        if isinstance(symbols, list):
+            extra["universe_size"] = len(symbols)
+        if isinstance(cache, dict):
+            extra["cached_symbols"] = len(cache)
+        if isinstance(etat_remote, dict) and isinstance(etat_remote.get("last_scan_ts"), (int, float)):
+            import time
+
+            extra["age_sec"] = max(0, int(time.time() - float(etat_remote["last_scan_ts"])))
+
+    return (
+        jsonify(
+            {
+                "status": "ok",
+                "dashboard_present": resolve_dashboard_path() is not None,
+                **extra,
+            }
+        ),
+        200,
+    )
 
 
 __all__ = [
