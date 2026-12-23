@@ -27,10 +27,14 @@ __all__ = [
 
 
 def _parse_port(raw: str | None, default: int = 10000) -> int:
-    if raw is None or not raw.strip():
+    """Valide et convertit le port d'écoute en respectant les bornes TCP [1..65535]."""
+    if raw is None:
+        return default
+    cleaned = raw.strip()
+    if not cleaned:
         return default
     try:
-        port = int(raw.strip())
+        port = int(cleaned)
     except ValueError:
         return default
     if not (1 <= port <= 65535):
@@ -39,13 +43,15 @@ def _parse_port(raw: str | None, default: int = 10000) -> int:
 
 
 def _ensure_dashboard_present() -> None:
+    """Vérifie la présence du fichier dashboard.html et journalise un avertissement sans bloquer."""
     dashboard_path = resolve_dashboard_path()
     if dashboard_path is not None:
         return
     fallback = Path(__file__).resolve().parent / "dashboard.html"
-    logs = ETAT.get("logs")
-    if isinstance(logs, list):
-        logs.append(f"WARN: dashboard.html introuvable ({fallback})")
+    if isinstance(ETAT, dict):
+        logs = ETAT.get("logs")
+        if isinstance(logs, list):
+            logs.append(f"WARN: dashboard.html introuvable ({fallback})")
 
 
 if __name__ == "__main__":
