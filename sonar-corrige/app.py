@@ -6,9 +6,9 @@ import threading
 import time
 import traceback as _tb
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, Union
+from typing import Any, Iterable, Optional, Union
 
-from flask import Flask, Response, jsonify
+from flask import Flask, Response, jsonify, request
 
 app = Flask(__name__)
 
@@ -20,14 +20,14 @@ ETAT: dict[str, Any] = {
 
 _SCANNER_LOCK = threading.Lock()
 _SCANNER_INSTANCE: Any | None = None
+_SCANNER_MODE: str = "none"
 _SCANNER_ERROR: str | None = None
 
 
-def _load_scanner_module() -> Any | None:
-    try:
-        return importlib.import_module("dashboard")
-    except Exception:
-        return None
+def _parse_csv_env(name: str, default: str) -> list[str]:
+    raw = os.getenv(name, default)
+    items = [part.strip().upper() for part in raw.split(",") if part.strip()]
+    return list(dict.fromkeys(items))
 
 
 def _fetch_live_metrics() -> tuple[str, str, float | None, float | None, list[dict[str, Any]]]:
@@ -70,27 +70,82 @@ def _fetch_live_metrics() -> tuple[str, str, float | None, float | None, list[di
         return (symbol, "ERROR", None, None, [])
 
 
+def _sync_etat_from_rotation(etat_rot: dict[str, Any]) -> None:
+    ETAT.clear()
+    ETAT.update(etat_rot)
+    last_ok = etat_rot.get("last_ok_at")
+    if isinstance(last_ok, str) and last_ok:
+        ETAT["last_ok_at"] = last_ok
+    ETAT["last_scan_ts"] = time.time()
+
+
+def _start_rotation_scanner() -> Any:
+    sr_mod = importlib.import_module("sonar_radar")
+    scanner_cls = getattr(sr_mod, "RotationScanner")
+    scanner = scanner_cls(
+        interval=os.getenv("SONAR_INTERVAL", "4h"),
+        limit=int(os.getenv("SONAR_LIMIT", "100")),
+        batch_size=int(os.getenv("SONAR_BATCH_SIZE", "5")),
+        cycle_sleep_sec=float(os.getenv("SONAR_CYCLE_SLEEP_SEC", "20")),
+        conviction_threshold=float(os.getenv("SONAR_CONVICTION_THRESHOLD", "0.62")),
+        pinned_symbols=_parse_csv_env("SONAR_PINNED", "ADAUSDT"),
+        universe=_parse_csv_env(
+            "SONAR_UNIVERSE",
+            "BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,ADAUSDT,XRPUSDT,DOGEUSDT,AVAXUSDT,"
+            "LINKUSDT,DOTUSDT,NEARUSDT,SUIUSDT,APTUSDT,ARBUSDT,OPUSDT,INJUSDT,"
+            "TIAUSDT,SEIUSDT,ATOMUSDT,LTCUSDT",
+        ),
+    )
+    scanner.start()
+    return scanner
+
+
+def _start_legacy_scanner() -> Any:
+    ls_mod = importlib.import_module("live_scanner")
+    scanner_cls = getattr(ls_mod, "LiveScanner")
+    scanner = scanner_cls(
+        etat=ETAT,
+        fetch_metrics=_fetch_live_metrics,
+        interval_sec=float(os.getenv("SONAR_SCAN_INTERVAL_SEC", "30")),
+        max_age_sec=float(os.getenv("SONAR_MAX_AGE_SEC", "120")),
+    )
+    scanner.start()
+    return scanner
+
+
 def _ensure_live_scanner() -> None:
-    global _SCANNER_INSTANCE, _SCANNER_ERROR
+    global _SCANNER_INSTANCE, _SCANNER_MODE, _SCANNER_ERROR
     with _SCANNER_LOCK:
         if _SCANNER_INSTANCE is not None:
             is_running = getattr(_SCANNER_INSTANCE, "is_running", None)
             if callable(is_running) and is_running():
                 return
+
+        preferred_mode = os.getenv("SONAR_SCANNER_MODE", "rotation").strip().lower()
         try:
-            ls_mod = importlib.import_module("live_scanner")
-            scanner_cls = getattr(ls_mod, "LiveScanner")
-            scanner = scanner_cls(
-                etat=ETAT,
-                fetch_metrics=_fetch_live_metrics,
-                interval_sec=float(os.getenv("SONAR_SCAN_INTERVAL_SEC", "30")),
-                max_age_sec=float(os.getenv("SONAR_MAX_AGE_SEC", "120")),
-            )
-            scanner.start()
-            _SCANNER_INSTANCE = scanner
+            if preferred_mode == "legacy":
+                _SCANNER_INSTANCE = _start_legacy_scanner()
+                _SCANNER_MODE = "legacy"
+            else:
+                _SCANNER_INSTANCE = _start_rotation_scanner()
+                _SCANNER_MODE = "rotation"
             _SCANNER_ERROR = None
+            ETAT.pop("scan_error", None)
+            ETAT.pop("scan_trace", None)
         except Exception as exc:
-            _SCANNER_ERROR = f"{type(exc).__name__}: {exc}"
+            first_err = f"{type(exc).__name__}: {exc}"
+            if preferred_mode != "legacy":
+                try:
+                    _SCANNER_INSTANCE = _start_legacy_scanner()
+                    _SCANNER_MODE = "legacy"
+                    _SCANNER_ERROR = f"Fallback legacy ({first_err})"
+                    ETAT["scan_error"] = _SCANNER_ERROR
+                    return
+                except Exception as legacy_exc:
+                    _SCANNER_ERROR = f"{first_err} | fallback: {type(legacy_exc).__name__}: {legacy_exc}"
+            else:
+                _SCANNER_ERROR = first_err
+            _SCANNER_MODE = "error"
             ETAT["scan_error"] = _SCANNER_ERROR
             ETAT["scan_trace"] = _tb.format_exc(limit=3)
 
@@ -186,9 +241,20 @@ def index() -> Response:
 @app.get("/api/etat")
 def api_etat() -> Response:
     _ensure_live_scanner()
-    payload = dict(ETAT)
+    requested_symbol = request.args.get("symbol")
+
+    if _SCANNER_MODE == "rotation" and _SCANNER_INSTANCE is not None and callable(getattr(_SCANNER_INSTANCE, "get_etat", None)):
+        payload = _SCANNER_INSTANCE.get_etat(requested_symbol=requested_symbol)
+        with _SCANNER_LOCK:
+            _sync_etat_from_rotation(payload)
+        payload["scanner_mode"] = "rotation"
+        return jsonify(payload)
+
+    with _SCANNER_LOCK:
+        payload = dict(ETAT)
     if _SCANNER_INSTANCE is not None and callable(getattr(_SCANNER_INSTANCE, "stats", None)):
         payload["scanner_stats"] = _SCANNER_INSTANCE.stats()
+    payload["scanner_mode"] = _SCANNER_MODE
     return jsonify(payload)
 
 
@@ -209,11 +275,22 @@ def healthz() -> tuple[Response, int]:
         "status": "ok",
         "dashboard_present": resolve_dashboard_path() is not None,
         "scanner_running": running,
+        "scanner_mode": _SCANNER_MODE,
     }
     if _SCANNER_ERROR:
         payload["scanner_error"] = _SCANNER_ERROR
-    if isinstance(ETAT.get("last_scan_ts"), (int, float)):
+
+    if _SCANNER_MODE == "rotation" and _SCANNER_INSTANCE is not None and callable(getattr(_SCANNER_INSTANCE, "get_etat", None)):
+        etat_rot = _SCANNER_INSTANCE.get_etat()
+        stats = etat_rot.get("scanner_stats") or {}
+        payload["cycles"] = stats.get("cycles", 0)
+        payload["cached_symbols"] = stats.get("cached_symbols", 0)
+        payload["universe_size"] = stats.get("universe_size", 0)
+        if etat_rot.get("age_sec") is not None:
+            payload["age_sec"] = etat_rot["age_sec"]
+    elif isinstance(ETAT.get("last_scan_ts"), (int, float)):
         payload["age_sec"] = max(0, int(time.time() - float(ETAT["last_scan_ts"])))
+
     return (jsonify(payload), 200)
 
 
