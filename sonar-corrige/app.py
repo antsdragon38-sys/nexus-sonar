@@ -35,6 +35,9 @@ SONAR_ECLOSION_PREVIEW = os.getenv("SONAR_ECLOSION_PREVIEW", "0").strip().lower(
 _SYMBOL_COOLDOWN_SEC = max(60.0, float(os.getenv("SONAR_SYMBOL_COOLDOWN_SEC", "900")))
 _ALERT_COOLDOWN_SEC = max(30.0, float(os.getenv("SONAR_ALERT_COOLDOWN_SEC", "120")))
 
+SONAR_BATCH_SIZE = max(1, int(os.getenv("SONAR_BATCH_SIZE", "12")))
+SONAR_BATCH_PAUSE_SEC = max(0.0, float(os.getenv("SONAR_BATCH_PAUSE_SEC", "0.35")))
+
 # Seuils d'avertissement majeur (haute conviction, anti-FOMO)
 MAJOR_VOL_RATIO_MIN = float(os.getenv("SONAR_MAJOR_VOL_RATIO_MIN", "2.5"))
 MAJOR_DELTA_MIN_PCT = float(os.getenv("SONAR_MAJOR_DELTA_MIN_PCT", "1.2"))
@@ -70,27 +73,80 @@ NEWS_FEEDS = [
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/537.15",
-    "nexus-sonar-rss/1.3 (+https://mon-sonar-1.onrender.com)",
+    "nexus-sonar-rss/1.4 (+https://mon-sonar-1.onrender.com)",
 ]
 
 DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 
 
-def parse_symbols(raw: str | None) -> list[str]:
+def parse_symbols(raw: str | None, fallback: list[str] | None = None) -> list[str]:
+    base = list(fallback) if fallback is not None else list(DEFAULT_SYMBOLS)
     if not raw:
-        return list(DEFAULT_SYMBOLS)
+        return base
     cleaned: list[str] = []
     for item in raw.split(","):
         sym = "".join(ch for ch in item.upper().strip() if ch.isalnum())
         if sym and sym not in cleaned:
             cleaned.append(sym)
-    return cleaned or list(DEFAULT_SYMBOLS)
+    return cleaned or base
 
 
-SONAR_SYMBOLS = parse_symbols(os.getenv("SONAR_SYMBOLS"))
+SONAR_SYMBOLS = parse_symbols(os.getenv("SONAR_SYMBOLS"), DEFAULT_SYMBOLS)
+SONAR_PINNED_SYMBOLS = [
+    s for s in parse_symbols(os.getenv("SONAR_PINNED_SYMBOLS"), SONAR_SYMBOLS[:3]) if s in SONAR_SYMBOLS
+] or SONAR_SYMBOLS[:1]
+
+
+class RotatingBatchScanner:
+    """Sélectionne un lot rotatif de paires spot tout en conservant les actifs épinglés."""
+
+    def __init__(self, symbols: list[str], pinned: list[str], batch_size: int) -> None:
+        self._lock = threading.Lock()
+        self.symbols = list(symbols)
+        self.pinned = [s for s in pinned if s in self.symbols]
+        self.rotating = [s for s in self.symbols if s not in self.pinned]
+        self.batch_size = max(1, int(batch_size))
+        self.cursor = 0
+
+    def next_batch(self) -> tuple[list[str], int, int]:
+        with self._lock:
+            total_rot = len(self.rotating)
+            if total_rot == 0:
+                return list(self.pinned), 0, 0
+            slots = max(1, self.batch_size - len(self.pinned))
+            batch_index = self.cursor // slots
+            batch_total = max(1, (total_rot + slots - 1) // slots)
+            start = self.cursor % total_rot
+            end = start + slots
+            if end <= total_rot:
+                chunk = self.rotating[start:end]
+            else:
+                chunk = self.rotating[start:] + self.rotating[: end - total_rot]
+            self.cursor = (self.cursor + slots) % total_rot
+            merged: list[str] = []
+            for sym in self.pinned + chunk:
+                if sym not in merged:
+                    merged.append(sym)
+            return merged, batch_index, batch_total
+
+    def state(self) -> dict[str, Any]:
+        with self._lock:
+            slots = max(1, self.batch_size - len(self.pinned))
+            total_rot = len(self.rotating)
+            return {
+                "universe_size": len(self.symbols),
+                "pinned_symbols": list(self.pinned),
+                "batch_size": self.batch_size,
+                "batch_index": (self.cursor // slots) if total_rot else 0,
+                "batch_total": max(1, (total_rot + slots - 1) // slots) if total_rot else 0,
+            }
+
+
+_BATCH_SCANNER = RotatingBatchScanner(SONAR_SYMBOLS, SONAR_PINNED_SYMBOLS, SONAR_BATCH_SIZE)
 
 _STATE_LOCK = threading.Lock()
 _SYMBOL_COOLDOWNS: dict[str, float] = {}
+_SYMBOL_RESULTS: dict[str, dict[str, Any]] = {}
 _FEED_COOLDOWNS: dict[str, float] = {}
 _LAST_WARN_TS: dict[str, float] = {}
 _LAST_ALERT_STATE: dict[str, tuple[str, float]] = {}
@@ -105,6 +161,7 @@ ETAT: dict[str, Any] = {
     "score_global": None,
     "age_sec": None,
     "last_scan_ts": None,
+    "rotation": _BATCH_SCANNER.state(),
     "snapshot": {
         "status": "Initialisation",
         "symbol": SONAR_SYMBOLS[0],
@@ -221,14 +278,17 @@ def _parse_pub_date(raw: str) -> float:
 def _extract_symbols_from_text(text: str) -> list[str]:
     low = text.lower()
     found: list[str] = []
-    mapping = {
+    aliases: dict[str, tuple[str, ...]] = {
         "BTCUSDT": ("bitcoin", "btc"),
         "ETHUSDT": ("ethereum", "eth"),
         "SOLUSDT": ("solana", "sol"),
         "BNBUSDT": ("bnb", "binance coin"),
         "XRPUSDT": ("xrp", "ripple"),
     }
-    for sym, tokens in mapping.items():
+    for sym in SONAR_SYMBOLS:
+        tokens = list(aliases.get(sym, ()))
+        if sym.endswith("USDT") and len(sym) > 4:
+            tokens.append(sym[:-4].lower())
         if any(re.search(rf"\b{re.escape(tok)}\b", low) for tok in tokens):
             found.append(sym)
     return found or ["GLOBAL"]
@@ -423,18 +483,19 @@ def fetch_klines(symbol: str, interval: str = "15m", limit: int = 40) -> list[di
             return []
 
     url = f"{BINANCE_URL}/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
-    req = urllib.request.Request(url, headers={"User-Agent": "nexus-sonar/1.3"})
+    req = urllib.request.Request(url, headers={"User-Agent": "nexus-sonar/1.4"})
     try:
         with urllib.request.urlopen(req, timeout=8) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        if exc.code == 400:
+        if exc.code in (400, 429):
+            cooldown = _SYMBOL_COOLDOWN_SEC if exc.code == 400 else max(_SYMBOL_COOLDOWN_SEC, 600.0)
             with _STATE_LOCK:
-                _SYMBOL_COOLDOWNS[symbol] = now + _SYMBOL_COOLDOWN_SEC
+                _SYMBOL_COOLDOWNS[symbol] = now + cooldown
             throttled_warning(
-                f"400_{symbol}",
-                f"Binance HTTP 400 sur {symbol} (cooldown {int(_SYMBOL_COOLDOWN_SEC)}s)",
-                min_interval_sec=_SYMBOL_COOLDOWN_SEC,
+                f"{exc.code}_{symbol}",
+                f"Binance HTTP {exc.code} sur {symbol} (cooldown {int(cooldown)}s)",
+                min_interval_sec=cooldown,
             )
             return []
         throttled_warning(f"http_{symbol}_{exc.code}", f"Binance HTTP {exc.code} sur {symbol}", 120.0)
@@ -598,11 +659,26 @@ def analyze_symbol(
         "risk_flag": risk_flag,
         "major_alert": major_type,
         "major_reasons": major_reasons,
+        "updated_ts": int(now),
     }
+
+
+def _scan_one_symbol(
+    sym: str,
+    news_items: list[dict[str, Any]],
+    news_sentiment: float,
+    now_ts: float,
+) -> dict[str, Any] | None:
+    candles = fetch_klines(sym, interval=SONAR_TIMEFRAME, limit=40)
+    if len(candles) < 12:
+        return None
+    return analyze_symbol(sym, candles, news_items, news_sentiment, now_ts=now_ts)
 
 
 def run_scan_cycle() -> None:
     global _STARTUP_LOGGED
+    batch_symbols, batch_idx, batch_total = _BATCH_SCANNER.next_batch()
+
     with _STATE_LOCK:
         if not _STARTUP_LOGGED:
             _STARTUP_LOGGED = True
@@ -610,26 +686,45 @@ def run_scan_cycle() -> None:
         else:
             should_log_src = False
     if should_log_src:
-        append_log(f"SRC BINANCE_URL={BINANCE_URL} symbols={','.join(SONAR_SYMBOLS)}")
+        append_log(
+            f"SRC BINANCE_URL={BINANCE_URL} universe={len(SONAR_SYMBOLS)} "
+            f"pinned={','.join(SONAR_PINNED_SYMBOLS)} batch={SONAR_BATCH_SIZE}"
+        )
 
     news_items, news_sentiment, sources_ok = fetch_news_bundle()
-    results: list[dict[str, Any]] = []
-    major_alerts: list[dict[str, Any]] = []
     now_ts = time.time()
+    fresh_results: list[dict[str, Any]] = []
 
-    for sym in SONAR_SYMBOLS:
-        candles = fetch_klines(sym, interval=SONAR_TIMEFRAME, limit=40)
-        if len(candles) < 12:
-            continue
-        item = analyze_symbol(sym, candles, news_items, news_sentiment, now_ts=now_ts)
-        results.append(item)
+    max_workers = min(4, max(1, len(batch_symbols)))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            pool.submit(_scan_one_symbol, sym, news_items, news_sentiment, now_ts)
+            for sym in batch_symbols
+        ]
+        for fut in as_completed(futures):
+            item = fut.result()
+            if item is not None:
+                fresh_results.append(item)
 
+    if SONAR_BATCH_PAUSE_SEC > 0 and batch_total > 1:
+        time.sleep(SONAR_BATCH_PAUSE_SEC)
+
+    major_alerts: list[dict[str, Any]] = []
+    with _STATE_LOCK:
+        for item in fresh_results:
+            _SYMBOL_RESULTS[item["symbol"]] = item
+        results = [dict(v) for v in _SYMBOL_RESULTS.values()]
+
+    for item in fresh_results:
+        sym = item["symbol"]
         if item["phase"].startswith("ECLOSION_") and should_emit_alert(sym, item["phase"], now_ts=now_ts):
             append_log(
                 f"ALERTE {item['phase']} sur {sym} "
                 f"(vol_ratio={item['vol_ratio']}x, range={item['range_pct']}%, news={item['news_sentiment']})"
             )
 
+    for item in results:
+        sym = item["symbol"]
         mtype = item.get("major_alert", "NONE")
         if mtype != "NONE":
             window_bucket = int(now_ts // MAJOR_COOLDOWN_SEC)
@@ -650,7 +745,7 @@ def run_scan_cycle() -> None:
                 "utc": time.strftime("%H:%M:%S UTC", time.gmtime(now_ts)),
             }
             major_alerts.append(alert_obj)
-            if should_emit_major_alert(sym, mtype, now_ts=now_ts):
+            if sym in batch_symbols and should_emit_major_alert(sym, mtype, now_ts=now_ts):
                 append_log(
                     f"MAJEUR {mtype} sur {sym} close={item['close']} "
                     f"vol={item['vol_ratio']}x delta={item['delta_pct']:+.2f}% score={item['score_global']}"
@@ -658,6 +753,11 @@ def run_scan_cycle() -> None:
 
     results.sort(key=lambda r: float(r.get("score_global", r.get("score_eclosion", 0.0))), reverse=True)
     major_alerts.sort(key=lambda a: float(a.get("score_global", 0.0)), reverse=True)
+
+    rotation_state = _BATCH_SCANNER.state()
+    rotation_state["last_batch_index"] = batch_idx
+    rotation_state["last_batch_total"] = batch_total
+    rotation_state["last_batch_symbols"] = list(batch_symbols)
 
     with _STATE_LOCK:
         leader = results[0] if results else {}
@@ -672,6 +772,7 @@ def run_scan_cycle() -> None:
         ETAT["score_global"] = score_global
         ETAT["last_scan_ts"] = now_ts
         ETAT["age_sec"] = 0
+        ETAT["rotation"] = rotation_state
         ETAT["eclosion"] = dict(leader) if leader else {}
         ETAT["eclosions"] = results
         ETAT["major_alerts"] = major_alerts
@@ -702,162 +803,4 @@ def run_scan_cycle() -> None:
 
     if results:
         primary_item = next((r for r in results if r["symbol"] == SONAR_SYMBOLS[0]), results[0])
-        append_log(
-            f"{primary_item['symbol']} {primary_item['phase']} "
-            f"({primary_item['score_norm'] if primary_item['score_norm'] is not None else '-'}) "
-            f"close={primary_item['close']} [news={news_sentiment:+.2f}, srcs={sources_ok}]"
-        )
-
-
-def build_etat_payload(etat: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
-    now = time.time() if now_ts is None else now_ts
-    with _STATE_LOCK:
-        safe_etat = dict(etat)
-        snap = dict(safe_etat.get("snapshot") or {})
-        eclosions_raw = safe_etat.get("eclosions")
-        eclosions = (
-            [dict(item) for item in eclosions_raw if isinstance(item, dict)]
-            if isinstance(eclosions_raw, list)
-            else []
-        )
-        major_raw = safe_etat.get("major_alerts")
-        major_alerts = (
-            [dict(item) for item in major_raw if isinstance(item, dict)]
-            if isinstance(major_raw, list)
-            else []
-        )
-        major_active = (
-            dict(safe_etat["major_alert_active"])
-            if isinstance(safe_etat.get("major_alert_active"), dict)
-            else None
-        )
-        news_raw = safe_etat.get("news_items")
-        news_items = (
-            [dict(item) for item in news_raw[:20] if isinstance(item, dict)]
-            if isinstance(news_raw, list)
-            else []
-        )
-        logs_raw = safe_etat.get("logs")
-        logs = [str(line) for line in logs_raw[-60:]] if isinstance(logs_raw, list) else []
-        marche_raw = safe_etat.get("marche")
-        marche = list(marche_raw) if isinstance(marche_raw, list) else []
-
-    leader = safe_etat.get("eclosion")
-    if not isinstance(leader, dict) or not leader.get("symbol"):
-        leader = eclosions[0] if eclosions else {}
-
-    last_scan_ts = safe_etat.get("last_scan_ts") or snap.get("last_scan_ts")
-    if isinstance(last_scan_ts, (int, float)) and last_scan_ts > 0:
-        age_sec = max(0, int(now - last_scan_ts))
-    else:
-        raw_age = snap.get("age_sec", safe_etat.get("age_sec"))
-        age_sec = int(raw_age) if isinstance(raw_age, (int, float)) else None
-
-    score_norm = (
-        snap.get("score_norm")
-        if snap.get("score_norm") is not None
-        else safe_etat.get("score_norm", safe_etat.get("trend_norm"))
-    )
-    score_global = (
-        snap.get("score_global")
-        if snap.get("score_global") is not None
-        else safe_etat.get("score_global")
-    )
-    regime = snap.get("regime") or leader.get("phase") or safe_etat.get("regime") or "NEUTRE"
-    snap["score_norm"] = score_norm
-    snap["score_global"] = score_global
-    snap["age_sec"] = age_sec
-    snap["regime"] = regime
-
-    return {
-        "scan_status": safe_etat.get("scan_status") or ("Actif" if eclosions or snap else "En attente"),
-        "regime": regime,
-        "score_norm": score_norm,
-        "score_global": score_global,
-        "age_sec": age_sec,
-        "snapshot": snap,
-        "eclosion": leader,
-        "eclosions": eclosions,
-        "major_alerts": major_alerts,
-        "major_alert_active": major_active,
-        "news_items": news_items,
-        "news_sentiment": safe_etat.get("news_sentiment", 0.0),
-        "news_sources_ok": safe_etat.get("news_sources_ok", 0),
-        "logs": logs,
-        "marche": marche,
-    }
-
-
-def _scanner_loop() -> None:
-    while True:
-        try:
-            run_scan_cycle()
-        except Exception as exc:
-            throttled_warning("loop_err", f"Erreur boucle scan: {exc}", 60.0)
-        time.sleep(SONAR_INTERVAL_SEC)
-
-
-_THREAD_STARTED = False
-_THREAD_LOCK = threading.Lock()
-
-
-def ensure_background_scanner() -> None:
-    global _THREAD_STARTED
-    if not SONAR_AUTO_SCAN:
-        return
-    with _THREAD_LOCK:
-        if _THREAD_STARTED:
-            return
-        worker = threading.Thread(target=_scanner_loop, name="sonar-scanner", daemon=True)
-        worker.start()
-        _THREAD_STARTED = True
-
-
-app = Flask(__name__, static_folder=str(BASE_DIR))
-
-
-@app.route("/favicon.ico", methods=["GET", "HEAD"])
-def favicon() -> Response:
-    return Response(status=204)
-
-
-@app.route("/", methods=["GET", "HEAD"])
-def index() -> Response:
-    ensure_background_scanner()
-    if not DASHBOARD_FILE.is_file():
-        return Response("dashboard.html introuvable", status=404, mimetype="text/plain; charset=utf-8")
-    return send_from_directory(str(BASE_DIR), "dashboard.html")
-
-
-@app.get("/api/etat")
-def api_etat() -> tuple[Response, int]:
-    ensure_background_scanner()
-    payload = build_etat_payload(ETAT)
-    return jsonify(payload), 200
-
-
-@app.get("/healthz")
-def healthz() -> tuple[Response, int]:
-    now = time.time()
-    with _STATE_LOCK:
-        cooldowns_active = sum(1 for _, until in _FEED_COOLDOWNS.items() if now < until)
-        last_scan_ts = ETAT.get("last_scan_ts")
-        age_sec = max(0, int(now - last_scan_ts)) if isinstance(last_scan_ts, (int, float)) else None
-        status = ETAT.get("scan_status")
-    return jsonify(
-        {
-            "ok": True,
-            "scan_status": status,
-            "age_sec": age_sec,
-            "symbols": SONAR_SYMBOLS,
-            "news_enabled": SONAR_NEWS_ENABLED,
-            "feeds_in_cooldown": cooldowns_active,
-        }
-    ), 200
-
-
-ensure_background_scanner()
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port, debug=False)
+        append
