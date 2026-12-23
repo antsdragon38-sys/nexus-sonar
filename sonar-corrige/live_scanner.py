@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
-import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal
@@ -24,6 +24,25 @@ class SonarSnapshot:
     reason: str
 
 
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _sanitize_series(series: Any) -> list[dict[str, Any]]:
+    if not isinstance(series, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in series[-120:]:
+        if isinstance(item, dict):
+            cleaned.append(dict(item))
+    return cleaned
+
+
 def build_snapshot(
     symbol: str,
     timeframe: str,
@@ -36,11 +55,14 @@ def build_snapshot(
     threshold: float = 0.35,
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
+    sym = str(symbol or "N/A")
+    tf = str(timeframe or "N/A")
+
     if fetched_at is None:
         return asdict(
             SonarSnapshot(
-                symbol=symbol,
-                timeframe=timeframe,
+                symbol=sym,
+                timeframe=tf,
                 regime="STALE",
                 score=0.0,
                 updated_at=now.isoformat(),
@@ -52,11 +74,13 @@ def build_snapshot(
 
     ts = fetched_at if fetched_at.tzinfo else fetched_at.replace(tzinfo=timezone.utc)
     age_sec = max(0.0, (now - ts).total_seconds())
-    if age_sec > max_age_sec:
+    max_age = float(max_age_sec) if _is_finite_number(max_age_sec) and float(max_age_sec) > 0 else 120.0
+
+    if age_sec > max_age:
         return asdict(
             SonarSnapshot(
-                symbol=symbol,
-                timeframe=timeframe,
+                symbol=sym,
+                timeframe=tf,
                 regime="STALE",
                 score=0.0,
                 updated_at=ts.isoformat(),
@@ -66,26 +90,34 @@ def build_snapshot(
             )
         )
 
-    if trend_norm is None or momentum_norm is None:
+    if not (
+        _is_finite_number(trend_norm)
+        and _is_finite_number(momentum_norm)
+        and _is_finite_number(w_trend)
+        and _is_finite_number(w_mom)
+        and _is_finite_number(threshold)
+    ):
         return asdict(
             SonarSnapshot(
-                symbol=symbol,
-                timeframe=timeframe,
+                symbol=sym,
+                timeframe=tf,
                 regime="INVALID",
                 score=0.0,
                 updated_at=ts.isoformat(),
                 age_sec=round(age_sec, 2),
                 source_ok=False,
-                reason="Indicateur manquant",
+                reason="Indicateur manquant ou non fini",
             )
         )
 
-    raw_score = w_trend * float(trend_norm) + w_mom * float(momentum_norm)
+    raw_score = float(w_trend) * float(trend_norm) + float(w_mom) * float(momentum_norm)
     score = max(-1.0, min(1.0, raw_score))
-    if score >= threshold:
+    thr = abs(float(threshold))
+
+    if score >= thr:
         regime: Regime = "HAUSSIER"
         reason = "Alignement haussier"
-    elif score <= -threshold:
+    elif score <= -thr:
         regime = "BAISSIER"
         reason = "Alignement baissier"
     else:
@@ -94,8 +126,8 @@ def build_snapshot(
 
     return asdict(
         SonarSnapshot(
-            symbol=symbol,
-            timeframe=timeframe,
+            symbol=sym,
+            timeframe=tf,
             regime=regime,
             score=round(score, 4),
             updated_at=ts.isoformat(),
@@ -113,19 +145,33 @@ class LiveScanner:
         fetch_metrics: Callable[[], tuple[str, str, float | None, float | None, list[dict[str, Any]]]],
         interval_sec: float = 30.0,
         max_age_sec: float = 120.0,
+        state_lock: threading.Lock | None = None,
     ) -> None:
         self._etat = etat
         self._fetch_metrics = fetch_metrics
-        self._interval_sec = max(5.0, float(interval_sec))
-        self._max_age_sec = max(10.0, float(max_age_sec))
+        self._interval_sec = max(5.0, float(interval_sec)) if _is_finite_number(interval_sec) else 30.0
+        self._max_age_sec = max(10.0, float(max_age_sec)) if _is_finite_number(max_age_sec) else 120.0
         self._lock = threading.Lock()
+        self._state_lock = state_lock
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._consecutive_errors = 0
+        self._last_ok_at: str | None = None
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
 
     def run_once(self) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
+        series: list[dict[str, Any]] = []
+        scan_ok = False
+
         try:
-            symbol, timeframe, trend_norm, momentum_norm, series = self._fetch_metrics()
+            payload = self._fetch_metrics()
+            if not isinstance(payload, (tuple, list)) or len(payload) != 5:
+                raise ValueError("Format de retour fetch_metrics invalide (5 elements attendus)")
+            symbol, timeframe, trend_norm, momentum_norm, raw_series = payload
+            series = _sanitize_series(raw_series)
             snapshot = build_snapshot(
                 symbol=symbol,
                 timeframe=timeframe,
@@ -134,8 +180,9 @@ class LiveScanner:
                 fetched_at=now,
                 max_age_sec=self._max_age_sec,
             )
-            log_entry = f"[{now.strftime('%H:%M:%S UTC')}] {symbol} {snapshot['regime']} ({snapshot['score']})"
+            log_entry = f"[{now.strftime('%H:%M:%S UTC')}] {snapshot['symbol']} {snapshot['regime']} ({snapshot['score']})"
             status = f"Actif ({snapshot['regime']})"
+            scan_ok = snapshot["regime"] != "INVALID"
         except Exception as exc:
             logger.exception("Echec du cycle de scan")
             snapshot = build_snapshot(
@@ -146,15 +193,25 @@ class LiveScanner:
                 fetched_at=now,
                 max_age_sec=self._max_age_sec,
             )
-            series = []
             log_entry = f"[{now.strftime('%H:%M:%S UTC')}] ERREUR scan: {exc}"
             status = "Degrade (erreur scan)"
 
         with self._lock:
+            if scan_ok:
+                self._consecutive_errors = 0
+                self._last_ok_at = snapshot["updated_at"]
+            else:
+                self._consecutive_errors += 1
+            consecutive_errors = self._consecutive_errors
+            last_ok_at = self._last_ok_at
+
+        def _commit_etat() -> None:
             self._etat["snapshot"] = snapshot
             self._etat["scan_status"] = status
+            self._etat["consecutive_errors"] = consecutive_errors
+            self._etat["last_ok_at"] = last_ok_at
             if series:
-                self._etat["marche"] = series[-120:]
+                self._etat["marche"] = series
             logs = list(self._etat.get("logs", []))
             logs.append(log_entry)
             self._etat["logs"] = logs[-100:]
@@ -169,10 +226,17 @@ class LiveScanner:
                     }
                 )
                 self._etat["signaux"] = signaux[-50:]
+
+        if self._state_lock is not None:
+            with self._state_lock:
+                _commit_etat()
+        else:
+            _commit_etat()
+
         return snapshot
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
+        if self.is_running():
             return
         self._stop_event.clear()
 
