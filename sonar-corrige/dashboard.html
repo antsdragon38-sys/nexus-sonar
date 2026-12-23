@@ -287,6 +287,11 @@
       color: var(--muted);
       font-size: 0.85rem;
     }
+
+    .empty-note .mono-tok {
+      font-family: var(--mono);
+      color: var(--text);
+    }
   </style>
 </head>
 <body>
@@ -316,7 +321,7 @@
       <div class="kpi">
         <div class="label">Pépites (OK)</div>
         <div id="kpiPepites" class="val">0</div>
-        <div id="kpiPepitesSub" class="sub">seuil: 0.62</div>
+        <div id="kpiPepitesSub" class="sub">seuil: 0.55</div>
       </div>
       <div class="kpi">
         <div class="label">Cycles Scan</div>
@@ -426,6 +431,13 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
 
+    const makeMono = (text) => {
+      const span = document.createElement("span");
+      span.className = "mono-tok";
+      span.textContent = String(text ?? "");
+      return span;
+    };
+
     function syncSymbolSelect(eclosions, activeSymbol) {
       const sel = document.getElementById("symbolSelect");
       const symbols = Array.from(new Set([
@@ -446,6 +458,9 @@
       const rot = data.rotation || {};
       const pepites = Array.isArray(data.pepites) ? data.pepites : [];
       const errCount = Number(data.consecutive_errors || 0);
+      const seuil = Number.isFinite(Number(data.conviction_threshold))
+        ? Number(data.conviction_threshold).toFixed(2)
+        : "0.55";
 
       const statusPill = document.getElementById("statusPill");
       const scanStatus = data.scan_status || data.status || "—";
@@ -460,8 +475,8 @@
 
       document.getElementById("kpiPepites").textContent = String(pepites.length);
       document.getElementById("kpiPepitesSub").textContent = pepites.length
-        ? `top: ${pepites[0].symbol} (${fmtNum(pepites[0].score_global, 3)})`
-        : "aucune cassure validée";
+        ? `top: ${pepites[0].symbol} (${fmtNum(pepites[0].score_global, 3)}) · seuil ${seuil}`
+        : `aucune cassure (seuil ${seuil})`;
 
       document.getElementById("kpiCycles").textContent = String(stats.cycles ?? 0);
       document.getElementById("kpiCache").textContent = `cache: ${stats.cached_symbols ?? 0}/${stats.universe_size ?? 0}`;
@@ -484,14 +499,36 @@
       const pepites = Array.isArray(data.pepites) ? data.pepites : [];
       const eclosions = Array.isArray(data.eclosions) ? data.eclosions : [];
       const activeSym = (data.snapshot && data.snapshot.symbol) || "";
+      const seuil = Number.isFinite(Number(data.conviction_threshold))
+        ? Number(data.conviction_threshold).toFixed(2)
+        : "0.55";
 
       const banner = document.getElementById("pepitesBanner");
+      banner.replaceChildren();
       if (pepites.length === 0) {
         const best = eclosions[0];
         banner.style.display = "block";
-        banner.innerHTML = best
-          ? `Aucune pépite validée (<code>ECLOSION</code> + <code>OK</code>) pour l'instant. Meilleur candidat : <strong>${escapeHtml(best.symbol)}</strong> (${escapeHtml(best.phase)}, score <code>${fmtNum(best.score_global, 4)}</code>, vol_ratio <code>${fmtNum(best.vol_ratio, 2)}</code>).`
-          : "Aucune donnée de scoring disponible pour le moment.";
+        if (!best) {
+          banner.textContent = "Aucune donnée de scoring disponible pour le moment.";
+        } else {
+          const symEl = document.createElement("strong");
+          symEl.textContent = String(best.symbol || "—");
+          banner.append(
+            "Aucune pépite validée (",
+            makeMono("ECLOSION"),
+            " + ",
+            makeMono("OK"),
+            `, seuil ${seuil}) pour l'instant. Meilleur candidat : `,
+            symEl,
+            " (",
+            makeMono(best.phase || "NEUTRE"),
+            `, score `,
+            makeMono(fmtNum(best.score_global, 4)),
+            `, vol_ratio `,
+            makeMono(fmtNum(best.vol_ratio, 2)),
+            ")."
+          );
+        }
       } else {
         banner.style.display = "none";
       }
@@ -689,34 +726,3 @@
         if (state.lastPayload) renderRadar(state.lastPayload);
       });
     });
-
-    document.querySelectorAll("th[data-sort]").forEach((th) => {
-      th.addEventListener("click", () => {
-        const key = th.dataset.sort;
-        if (state.sortKey === key) state.sortDir *= -1;
-        else {
-          state.sortKey = key;
-          state.sortDir = key === "symbol" ? 1 : -1;
-        }
-        if (state.lastPayload) renderRadar(state.lastPayload);
-      });
-    });
-
-    document.getElementById("searchInput").addEventListener("input", (e) => {
-      state.search = e.target.value;
-      if (state.lastPayload) renderRadar(state.lastPayload);
-    });
-
-    document.getElementById("refreshBtn").addEventListener("click", fetchEtat);
-
-    document.getElementById("autoBtn").addEventListener("click", (e) => {
-      state.autoRefresh = !state.autoRefresh;
-      e.target.classList.toggle("active", state.autoRefresh);
-      resetAutoTimer();
-    });
-
-    fetchEtat();
-    resetAutoTimer();
-  </script>
-</body>
-</html>
