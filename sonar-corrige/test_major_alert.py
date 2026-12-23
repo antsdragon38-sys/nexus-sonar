@@ -1,4 +1,18 @@
+from __future__ import annotations
+
+import math
 import time
+from typing import Any
+
+
+def _to_finite_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
 
 
 def make_candles(
@@ -7,8 +21,12 @@ def make_candles(
     delta_last: float = 0.015,
     delta_prev: float = 0.008,
     calm: bool = False,
-) -> list[dict]:
-    candles = []
+) -> list[dict[str, float]]:
+    spike = max(0.0, _to_finite_float(vol_spike, 3.2))
+    d_last = abs(_to_finite_float(delta_last, 0.015))
+    d_prev = abs(_to_finite_float(delta_prev, 0.008))
+
+    candles: list[dict[str, float]] = []
     price = 47000.0
     for _ in range(38):
         o = price
@@ -27,8 +45,8 @@ def make_candles(
     if calm:
         return candles
 
-    sign = 1.0 if direction == "up" else -1.0
-    c_prev = price * (1.0 + sign * abs(delta_prev))
+    sign = 1.0 if str(direction).lower() == "up" else -1.0
+    c_prev = price * (1.0 + sign * d_prev)
     candles.append(
         {
             "open": price,
@@ -39,14 +57,14 @@ def make_candles(
         }
     )
 
-    c_last = c_prev * (1.0 + sign * abs(delta_last))
+    c_last = c_prev * (1.0 + sign * d_last)
     candles.append(
         {
             "open": c_prev,
             "high": max(c_prev, c_last) * 1.003,
             "low": min(c_prev, c_last) * 0.997,
             "close": c_last,
-            "volume": 100.0 * vol_spike,
+            "volume": 100.0 * spike,
         }
     )
     return candles
@@ -54,60 +72,102 @@ def make_candles(
 
 def simulate_major(
     symbol: str,
-    candles: list[dict],
-    news_items: list[dict],
+    candles: list[dict[str, Any]],
+    news_items: list[dict[str, Any]],
     global_sent: float,
     now_ts: float,
     calm_vol_threshold: float = 0.6,
     calm_score_cap: float = 35.0,
-) -> dict:
-    if len(candles) < 3:
-        return {"major_alert": "NONE", "vol_ratio": 0.0, "range_pct": 0.0, "score_global": 0.0}
+) -> dict[str, Any]:
+    empty = {"major_alert": "NONE", "vol_ratio": 0.0, "range_pct": 0.0, "score_global": 0.0}
+    if not isinstance(candles, list) or len(candles) < 3:
+        return empty
 
-    closes = [float(c["close"]) for c in candles]
-    highs = [float(c["high"]) for c in candles]
-    lows = [float(c["low"]) for c in candles]
-    vols = [float(c["volume"]) for c in candles]
+    now_val = _to_finite_float(now_ts, time.time())
+    g_sent = _to_finite_float(global_sent, 0.0)
+    calm_vol = max(0.0, _to_finite_float(calm_vol_threshold, 0.6))
+    calm_cap = max(0.0, min(100.0, _to_finite_float(calm_score_cap, 35.0)))
 
-    if closes[-2] == 0.0 or closes[-3] == 0.0:
-        return {"major_alert": "NONE", "vol_ratio": 0.0, "range_pct": 0.0, "score_global": 0.0}
+    closes = [_to_finite_float(c.get("close"), math.nan) for c in candles]
+    highs = [_to_finite_float(c.get("high"), math.nan) for c in candles]
+    lows = [_to_finite_float(c.get("low"), math.nan) for c in candles]
+    vols = [_to_finite_float(c.get("volume"), 0.0) for c in candles]
+
+    if not (
+        math.isfinite(closes[-1])
+        and math.isfinite(closes[-2])
+        and math.isfinite(closes[-3])
+        and closes[-2] != 0.0
+        and closes[-3] != 0.0
+    ):
+        return empty
 
     delta_pct = (closes[-1] - closes[-2]) / closes[-2] * 100.0
     prev_delta_pct = (closes[-2] - closes[-3]) / closes[-3] * 100.0
 
-    prior_highs = highs[-21:-1] if len(highs) >= 21 else highs[:-1]
-    prior_lows = lows[-21:-1] if len(lows) >= 21 else lows[:-1]
-    breakout_high = max(prior_highs) if prior_highs else max(highs)
-    breakout_low = min(prior_lows) if prior_lows else min(lows)
+    valid_highs = [h for h in highs[-21:-1] if math.isfinite(h)] or [h for h in highs if math.isfinite(h)]
+    valid_lows = [l for l in lows[-21:-1] if math.isfinite(l)] or [l for l in lows if math.isfinite(l)]
+    if not valid_highs or not valid_lows:
+        return empty
 
-    win_low = min(lows[-20:])
-    range_pct = ((max(highs[-20:]) - win_low) / win_low * 100.0) if win_low > 0 else 999.0
+    breakout_high = max(valid_highs)
+    breakout_low = min(valid_lows)
 
-    hist_vols = vols[-21:-1] if len(vols) > 1 else vols
+    win_highs = [h for h in highs[-20:] if math.isfinite(h)]
+    win_lows = [l for l in lows[-20:] if math.isfinite(l)]
+    if win_highs and win_lows and min(win_lows) > 0.0:
+        win_low = min(win_lows)
+        range_pct = (max(win_highs) - win_low) / win_low * 100.0
+    else:
+        range_pct = 999.0
+
+    hist_vols = [max(0.0, v) for v in (vols[-21:-1] if len(vols) > 1 else vols)]
     avg_vol = (sum(hist_vols) / len(hist_vols)) if hist_vols else 0.0
-    vol_ratio = (vols[-1] / avg_vol) if avg_vol > 0 else 0.0
+    last_vol = max(0.0, vols[-1])
+    vol_ratio = (last_vol / avg_vol) if avg_vol > 0.0 else 0.0
 
+    sym_norm = str(symbol or "").strip().upper()
     sym_news = [
         n
-        for n in news_items
-        if symbol in n.get("symbols", []) or "GLOBAL" in n.get("symbols", [])
+        for n in (news_items or [])
+        if isinstance(n, dict)
+        and (
+            sym_norm in {str(s).strip().upper() for s in n.get("symbols", [])}
+            or "GLOBAL" in {str(s).strip().upper() for s in n.get("symbols", [])}
+        )
     ]
-    has_critical = any(
-        n.get("risk") == "NEWS_CRITICAL"
-        and (now_ts - float(n.get("published_ts", 0.0))) <= 6 * 3600
-        for n in sym_news[:6]
-    )
-    sym_sent = (
-        sum(float(n.get("sentiment", 0.0)) for n in sym_news[:8]) / len(sym_news[:8])
-        if sym_news
-        else global_sent * 0.5
-    )
+
+    has_critical = False
+    for n in sym_news[:6]:
+        if n.get("risk") != "NEWS_CRITICAL":
+            continue
+        pub_ts = _to_finite_float(n.get("published_ts"), float("-inf"))
+        age_sec = now_val - pub_ts
+        if 0.0 <= age_sec <= 6 * 3600:
+            has_critical = True
+            break
+
+    if sym_news:
+        sent_vals = [_to_finite_float(n.get("sentiment"), 0.0) for n in sym_news[:8]]
+        sym_sent = sum(sent_vals) / len(sent_vals)
+    else:
+        sym_sent = g_sent * 0.5
 
     major_type = "NONE"
     if not has_critical and range_pct <= 5.5 and vol_ratio >= 2.5:
-        if delta_pct >= 1.2 and prev_delta_pct > 0.0 and closes[-1] > breakout_high and sym_sent >= -0.15:
+        if (
+            delta_pct >= 1.2
+            and prev_delta_pct > 0.0
+            and closes[-1] > breakout_high
+            and sym_sent >= -0.15
+        ):
             major_type = "ALERTE_MAJEURE_HAUSS"
-        elif delta_pct <= -1.2 and prev_delta_pct < 0.0 and closes[-1] < breakout_low:
+        elif (
+            delta_pct <= -1.2
+            and prev_delta_pct < 0.0
+            and closes[-1] < breakout_low
+            and sym_sent <= 0.15
+        ):
             major_type = "ALERTE_MAJEURE_BAISS"
 
     score_marche = min(100.0, max(0.0, (vol_ratio * 22.0) + abs(delta_pct) * 14.0))
@@ -116,8 +176,8 @@ def simulate_major(
     score_global = min(100.0, max(0.0, score_marche * 0.8 + (50.0 + sym_sent * 15.0) * 0.2))
     if has_critical:
         score_global *= 0.85
-    if vol_ratio < calm_vol_threshold:
-        score_global = min(score_global, calm_score_cap)
+    if vol_ratio < calm_vol:
+        score_global = min(score_global, calm_cap)
     score_global = round(score_global, 2)
 
     if major_type != "NONE" and score_global < 75.0:
@@ -131,11 +191,21 @@ def simulate_major(
     }
 
 
-def check_cooldown(state: dict[str, float], sym: str, mtype: str, ts: float, cd: float = 1800.0) -> bool:
-    key = f"{sym}:{mtype}"
+def check_cooldown(
+    state: dict[str, float],
+    sym: str,
+    mtype: str,
+    ts: float,
+    cd: float = 1800.0,
+) -> bool:
+    ts_val = _to_finite_float(ts, math.nan)
+    if not math.isfinite(ts_val):
+        return False
+    cooldown_sec = max(0.0, _to_finite_float(cd, 1800.0))
+    key = f"{str(sym).strip().upper()}:{str(mtype).strip().upper()}"
     prev = state.get(key)
-    if prev is None or (ts - prev) >= cd:
-        state[key] = ts
+    if prev is None or (ts_val - prev) >= cooldown_sec:
+        state[key] = ts_val
         return True
     return False
 
