@@ -4,8 +4,11 @@ import json
 import logging
 import math
 import os
-from pathlib import Path
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 from flask import Response, jsonify
@@ -187,6 +190,107 @@ def _auto_scan_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def _to_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _append_diag_log(message: str) -> None:
+    with STATE_LOCK:
+        if isinstance(ETAT, dict):
+            logs = list(ETAT.get("logs", []))
+            logs.append(message)
+            ETAT["logs"] = logs[-100:]
+
+
+def _compute_metrics_from_closes(closes: list[float]) -> tuple[float | None, float | None]:
+    """Calcule trend_norm et momentum_norm bornés dans [-1, 1] à partir de clôtures."""
+    if len(closes) < 5:
+        return None, None
+    last_close = closes[-1]
+    if last_close <= 0:
+        return None, None
+
+    fast_window = closes[-min(len(closes), 10) :]
+    slow_window = closes[-min(len(closes), 30) :]
+    ema_fast = sum(fast_window) / len(fast_window)
+    ema_slow = sum(slow_window) / len(slow_window)
+
+    trend_raw = (ema_fast - ema_slow) / ema_slow if ema_slow > 0 else 0.0
+    mom_base = closes[-min(len(closes), 6)]
+    mom_raw = (last_close - mom_base) / mom_base if mom_base > 0 else 0.0
+
+    trend_norm = max(-1.0, min(1.0, trend_raw * 40.0))
+    momentum_norm = max(-1.0, min(1.0, mom_raw * 30.0))
+    return round(trend_norm, 4), round(momentum_norm, 4)
+
+
+def _fetch_binance_klines(
+    symbol: str,
+    timeframe: str,
+    limit: int = 60,
+    timeout_sec: float = 8.0,
+) -> list[dict[str, Any]]:
+    """Récupère les bougies publiques Binance Spot (avec repli sur data-api.binance.vision)."""
+    query = urllib.parse.urlencode(
+        {
+            "symbol": symbol.upper(),
+            "interval": timeframe,
+            "limit": max(10, min(limit, 200)),
+        }
+    )
+    endpoints = (
+        f"https://api.binance.com/api/v3/klines?{query}",
+        f"https://data-api.binance.vision/api/v3/klines?{query}",
+    )
+
+    last_error: Exception | None = None
+    for url in endpoints:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "NexusSonar/1.0 (+https://mon-sonar-1.onrender.com)"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                raw_body = resp.read().decode("utf-8")
+            rows = json.loads(raw_body)
+            if not isinstance(rows, list) or not rows:
+                continue
+            series: list[dict[str, Any]] = []
+            for row in rows:
+                if not isinstance(row, list) or len(row) < 5:
+                    continue
+                open_price = _to_finite_float(row[1])
+                high_price = _to_finite_float(row[2])
+                low_price = _to_finite_float(row[3])
+                close_price = _to_finite_float(row[4])
+                if close_price is None:
+                    continue
+                series.append(
+                    {
+                        "timestamp": int(row[0]) if _to_finite_float(row[0]) is not None else 0,
+                        "open": open_price,
+                        "high": high_price,
+                        "low": low_price,
+                        "close": close_price,
+                    }
+                )
+            if series:
+                return series
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+            last_error = exc
+            logger.warning("Échec récupération klines sur %s : %s", url, exc)
+
+    if last_error is not None:
+        raise RuntimeError(f"Source Binance indisponible: {last_error}") from last_error
+    return []
+
+
 def _build_fetch_metrics() -> Callable[[], tuple[str, str, float | None, float | None, list[dict[str, Any]]]]:
     """Construit un fournisseur de métriques compatible avec LiveScanner.fetch_metrics."""
     try:
@@ -199,28 +303,38 @@ def _build_fetch_metrics() -> Callable[[], tuple[str, str, float | None, float |
     except Exception:
         logger.debug("Aucun fournisseur de métriques natif dans dashboard.py", exc_info=True)
 
-    symbol = os.environ.get("SONAR_SYMBOL", "BTCUSDT").strip() or "BTCUSDT"
+    symbol = (os.environ.get("SONAR_SYMBOL", "BTCUSDT").strip() or "BTCUSDT").upper()
     timeframe = os.environ.get("SONAR_TIMEFRAME", "15m").strip() or "15m"
+    timeout_sec = _parse_float_env("SONAR_HTTP_TIMEOUT_SEC", default=8.0, min_val=2.0)
 
-    def _fallback_fetch_metrics() -> tuple[str, str, float | None, float | None, list[dict[str, Any]]]:
-        with STATE_LOCK:
-            marche_raw = ETAT.get("marche", []) if isinstance(ETAT, dict) else []
-            series = [dict(item) for item in marche_raw if isinstance(item, dict)][-120:]
-            trend_val = ETAT.get("trend_norm") if isinstance(ETAT, dict) else None
-            mom_val = ETAT.get("momentum_norm") if isinstance(ETAT, dict) else None
+    def _market_fetch_metrics() -> tuple[str, str, float | None, float | None, list[dict[str, Any]]]:
+        try:
+            series = _fetch_binance_klines(
+                symbol=symbol,
+                timeframe=timeframe,
+                limit=60,
+                timeout_sec=timeout_sec,
+            )
+            closes = [
+                c
+                for item in series
+                if (c := _to_finite_float(item.get("close"))) is not None
+            ]
+            trend_norm, momentum_norm = _compute_metrics_from_closes(closes)
+            if trend_norm is None or momentum_norm is None:
+                _append_diag_log(f"fetch_metrics: série insuffisante ({len(closes)} points) pour {symbol}")
+                return (symbol, timeframe, None, None, series)
+            return (symbol, timeframe, trend_norm, momentum_norm, series)
+        except Exception as exc:
+            _append_diag_log(f"fetch_metrics fallback ({symbol} {timeframe}): {exc}")
+            with STATE_LOCK:
+                marche_raw = ETAT.get("marche", []) if isinstance(ETAT, dict) else []
+                series_fallback = [dict(item) for item in marche_raw if isinstance(item, dict)][-120:]
+                trend_val = _to_finite_float(ETAT.get("trend_norm") if isinstance(ETAT, dict) else None)
+                mom_val = _to_finite_float(ETAT.get("momentum_norm") if isinstance(ETAT, dict) else None)
+            return (symbol, timeframe, trend_val, mom_val, series_fallback)
 
-        def _to_opt_float(v: Any) -> float | None:
-            if isinstance(v, bool) or v is None:
-                return None
-            try:
-                f = float(v)
-                return f if math.isfinite(f) else None
-            except (TypeError, ValueError):
-                return None
-
-        return (symbol, timeframe, _to_opt_float(trend_val), _to_opt_float(mom_val), series)
-
-    return _fallback_fetch_metrics
+    return _market_fetch_metrics
 
 
 _scanner_instance: Any = None
