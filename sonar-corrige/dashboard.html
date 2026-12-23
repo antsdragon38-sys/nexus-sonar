@@ -143,6 +143,43 @@
       color: var(--muted);
       text-align: center;
     }
+    .news-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 8px;
+    }
+    .news-item {
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid #172440;
+      background: #060b18;
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: flex-start;
+    }
+    .news-title {
+      color: var(--text);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .news-title:hover { text-decoration: underline; }
+    .news-meta {
+      color: var(--muted);
+      font-size: 12px;
+      margin-top: 4px;
+    }
+    .news-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 8px;
+      border-radius: 999px;
+      border: 1px solid #2b4c7e;
+      white-space: nowrap;
+    }
   </style>
 </head>
 <body>
@@ -180,7 +217,7 @@
       <div id="logs-box" class="logs-box">En attente des journaux...</div>
     </section>
 
-    <section id="eclosions-panel" class="card">
+    <section id="eclosions-panel" class="card" style="margin-bottom:16px;">
       <div class="radar-head">
         <h2>Radar Éclosions (Multi-actifs)</h2>
         <span id="eclosion-leader-badge" class="badge">EN ATTENTE</span>
@@ -194,7 +231,7 @@
               <th>Phase</th>
               <th class="num">Vol Ratio</th>
               <th class="num">Range %</th>
-              <th class="num">Score</th>
+              <th class="num">Score Global</th>
               <th>Risque</th>
             </tr>
           </thead>
@@ -203,6 +240,17 @@
           </tbody>
         </table>
       </div>
+    </section>
+
+    <section id="news-panel" class="card">
+      <div class="radar-head">
+        <h2>Flux & Catalyseurs Presse Crypto</h2>
+        <span id="news-sentiment-badge" class="badge">NEWS 0.00</span>
+      </div>
+      <p id="news-meta" class="radar-meta">En attente des flux RSS...</p>
+      <ul id="news-list" class="news-list">
+        <li class="empty-msg">Chargement des actualités...</li>
+      </ul>
     </section>
   </div>
 
@@ -268,7 +316,7 @@
           " (" + String(leader.timeframe || "15m") + ")" +
           " — vol_ratio=" + (leader.vol_ratio ?? "-") + "x" +
           ", range=" + (leader.range_pct ?? "-") + "%" +
-          ", score=" + (leader.score_eclosion ?? "-");
+          ", score_global=" + (leader.score_global ?? leader.score_eclosion ?? "-");
       } else {
         badge.textContent = "NEUTRE";
         setBadgeClass(badge, "NEUTRE");
@@ -307,13 +355,70 @@
 
         const tdScore = document.createElement("td");
         tdScore.className = "num";
-        tdScore.textContent = String(r.score_eclosion ?? "-");
+        tdScore.textContent = String(r.score_global ?? r.score_eclosion ?? "-");
 
         const tdRisk = document.createElement("td");
         tdRisk.textContent = String(r.risk_flag || "OK");
 
         tr.append(tdSym, tdPhase, tdVol, tdRange, tdScore, tdRisk);
         tbody.appendChild(tr);
+      });
+    }
+
+    function renderNews(data) {
+      const list = document.getElementById("news-list");
+      const badge = document.getElementById("news-sentiment-badge");
+      const meta = document.getElementById("news-meta");
+      if (!list || !badge || !meta) return;
+
+      const sent = Number(data && data.news_sentiment);
+      const sentVal = Number.isFinite(sent) ? sent : 0;
+      const srcsOk = Number(data && data.news_sources_ok) || 0;
+      badge.textContent = "NEWS " + (sentVal >= 0 ? "+" : "") + sentVal.toFixed(2);
+      setBadgeClass(badge, sentVal > 0.15 ? "HAUSS" : (sentVal < -0.15 ? "BAISS" : "NEUTRE"));
+
+      const items = Array.isArray(data && data.news_items) ? data.news_items : [];
+      meta.textContent = items.length
+        ? items.length + " dépêches dédupliquées — " + srcsOk + " flux actifs."
+        : "Aucune dépêche disponible (cache/flux en attente).";
+
+      list.textContent = "";
+      if (!items.length) {
+        const li = document.createElement("li");
+        li.className = "empty-msg";
+        li.textContent = "Aucun article récent.";
+        list.appendChild(li);
+        return;
+      }
+
+      items.slice(0, 8).forEach(function (it) {
+        const li = document.createElement("li");
+        li.className = "news-item";
+
+        const left = document.createElement("div");
+        const link = document.createElement("a");
+        link.className = "news-title";
+        link.textContent = String(it.title || "Sans titre");
+        if (typeof it.url === "string" && (it.url.startsWith("https://") || it.url.startsWith("http://"))) {
+          link.href = it.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+        }
+
+        const sub = document.createElement("div");
+        sub.className = "news-meta";
+        const syms = Array.isArray(it.symbols) ? it.symbols.join(", ") : "GLOBAL";
+        sub.textContent = (it.source || "flux") + " • " + (it.published_utc || "") + " • " + syms;
+
+        left.append(link, sub);
+
+        const tag = document.createElement("span");
+        tag.className = "news-tag";
+        const s = Number(it.sentiment) || 0;
+        tag.textContent = (it.risk && it.risk !== "OK") ? it.risk : ((s >= 0 ? "+" : "") + s.toFixed(2));
+
+        li.append(left, tag);
+        list.appendChild(li);
       });
     }
 
@@ -366,6 +471,7 @@
         drawChart(data.marche);
       }
       renderEclosions(data);
+      renderNews(data);
     }
 
     async function pollEtat() {
