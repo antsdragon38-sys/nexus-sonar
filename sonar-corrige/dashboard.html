@@ -85,10 +85,26 @@
       margin-bottom: 16px;
       padding: 14px;
     }
+    .chart-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .chart-meta {
+      color: var(--muted);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
     canvas {
       width: 100%;
       height: 280px;
       display: block;
+      border-radius: 10px;
+      background: #060b18;
+      border: 1px solid #172440;
     }
     h2 {
       margin: 0 0 10px;
@@ -209,6 +225,10 @@
     </section>
 
     <section class="card chart-wrap" aria-label="Courbe du marché">
+      <div class="chart-head">
+        <h2 style="margin:0;">Courbe du marché</h2>
+        <span id="chart-meta" class="chart-meta">En attente de points...</span>
+      </div>
       <canvas id="price-chart" width="1200" height="280"></canvas>
     </section>
 
@@ -244,7 +264,7 @@
 
     <section id="news-panel" class="card">
       <div class="radar-head">
-        <h2>Flux & Catalyseurs Presse Crypto</h2>
+        <h2>Flux &amp; Catalyseurs Presse Crypto</h2>
         <span id="news-sentiment-badge" class="badge">NEWS 0.00</span>
       </div>
       <p id="news-meta" class="radar-meta">En attente des flux RSS...</p>
@@ -266,8 +286,9 @@
       else if (p.indexOf("PRE_ECLOSION") !== -1) el.classList.add("pre");
     }
 
-    function drawChart(series) {
+    function drawChart(series, fallbackClose, symbolLabel) {
       const canvas = document.getElementById("price-chart");
+      const metaEl = document.getElementById("chart-meta");
       if (!canvas || !canvas.getContext) return;
       const ctx = canvas.getContext("2d");
       const w = canvas.width;
@@ -278,24 +299,104 @@
         .map(function (pt) { return typeof pt === "object" && pt ? Number(pt.close) : NaN; })
         .filter(function (v) { return Number.isFinite(v); });
 
-      if (closes.length < 2) return;
+      const padLeft = 18;
+      const padRight = 18;
+      const padTop = 24;
+      const padBottom = 26;
+
+      // Grille horizontale légère
+      ctx.strokeStyle = "#13203a";
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; i++) {
+        const gy = padTop + (i / 4) * (h - padTop - padBottom);
+        ctx.beginPath();
+        ctx.moveTo(padLeft, gy);
+        ctx.lineTo(w - padRight, gy);
+        ctx.stroke();
+      }
+
+      if (closes.length < 2) {
+        const solo = closes.length === 1 ? closes[0] : Number(fallbackClose);
+        ctx.fillStyle = "#93a6c8";
+        ctx.font = "600 18px system-ui, -apple-system, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(
+          Number.isFinite(solo)
+            ? "Collecte de l'historique en cours... (dernier close : " + solo + ")"
+            : "Collecte de l'historique en cours...",
+          w / 2,
+          h / 2
+        );
+        if (metaEl) {
+          metaEl.textContent = (symbolLabel || "ACTIF") + " • " + closes.length + " point(s)";
+        }
+        return;
+      }
 
       const minV = Math.min.apply(null, closes);
       const maxV = Math.max.apply(null, closes);
-      const span = maxV - minV || 1;
-      const padX = 16;
-      const padY = 18;
+      const lastV = closes[closes.length - 1];
+      const rawSpan = maxV - minV;
+      const span = rawSpan > 0 ? rawSpan : Math.max(Math.abs(lastV) * 0.002, 1e-6);
+      const lowBound = rawSpan > 0 ? minV : lastV - span / 2;
+      const highBound = rawSpan > 0 ? maxV : lastV + span / 2;
+      const normSpan = highBound - lowBound || 1;
 
+      const plotW = w - padLeft - padRight;
+      const plotH = h - padTop - padBottom;
+
+      // Zone dégradée sous la courbe
+      const grad = ctx.createLinearGradient(0, padTop, 0, h - padBottom);
+      grad.addColorStop(0, "rgba(24, 160, 251, 0.28)");
+      grad.addColorStop(1, "rgba(24, 160, 251, 0.0)");
+
+      ctx.beginPath();
+      closes.forEach(function (val, idx) {
+        const x = padLeft + (idx / (closes.length - 1)) * plotW;
+        const y = padTop + plotH - ((val - lowBound) / normSpan) * plotH;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.lineTo(padLeft + plotW, padTop + plotH);
+      ctx.lineTo(padLeft, padTop + plotH);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Courbe principale
       ctx.strokeStyle = "#18a0fb";
       ctx.lineWidth = 3;
       ctx.beginPath();
       closes.forEach(function (val, idx) {
-        const x = padX + (idx / (closes.length - 1)) * (w - padX * 2);
-        const y = h - padY - ((val - minV) / span) * (h - padY * 2);
+        const x = padLeft + (idx / (closes.length - 1)) * plotW;
+        const y = padTop + plotH - ((val - lowBound) / normSpan) * plotH;
         if (idx === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
       ctx.stroke();
+
+      // Point final
+      const lastX = padLeft + plotW;
+      const lastY = padTop + plotH - ((lastV - lowBound) / normSpan) * plotH;
+      ctx.fillStyle = "#7cc4ff";
+      ctx.beginPath();
+      ctx.arc(lastX, lastY, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Libellés min / max
+      ctx.fillStyle = "#93a6c8";
+      ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.textAlign = "left";
+      ctx.fillText("MAX " + maxV, padLeft + 4, padTop - 7);
+      ctx.fillText("MIN " + minV, padLeft + 4, h - 8);
+
+      if (metaEl) {
+        metaEl.textContent =
+          (symbolLabel || "ACTIF") +
+          " • " + closes.length + " pts • Dernier : " + lastV +
+          " (min " + minV + " / max " + maxV + ")";
+      }
     }
 
     function renderEclosions(data) {
@@ -426,6 +527,7 @@
       if (!data || typeof data !== "object") return;
       const snap = data.snapshot && typeof data.snapshot === "object" ? data.snapshot : {};
       const leader = data.eclosion && typeof data.eclosion === "object" ? data.eclosion : null;
+      const rows = Array.isArray(data.eclosions) ? data.eclosions : [];
 
       const statusEl = document.getElementById("kpi-status");
       const scoreEl = document.getElementById("kpi-score");
@@ -452,9 +554,9 @@
           : "-";
       }
 
+      const sym = snap.symbol || (leader && leader.symbol) || "-";
+      const tf = snap.timeframe || (leader && leader.timeframe) || "15m";
       if (assetEl) {
-        const sym = snap.symbol || (leader && leader.symbol) || "-";
-        const tf = snap.timeframe || (leader && leader.timeframe) || "15m";
         assetEl.textContent = sym + " (" + tf + ")";
       }
 
@@ -467,9 +569,11 @@
       if (logsBox && Array.isArray(data.logs)) {
         logsBox.textContent = data.logs.length ? data.logs.slice(-25).join("\n") : "Aucun journal.";
       }
-      if (Array.isArray(data.marche)) {
-        drawChart(data.marche);
-      }
+
+      const primaryRow = rows.find(function (r) { return r && r.symbol === sym; }) || leader || rows[0] || null;
+      const fallbackClose = primaryRow ? primaryRow.close : null;
+      drawChart(Array.isArray(data.marche) ? data.marche : [], fallbackClose, sym + " " + tf);
+
       renderEclosions(data);
       renderNews(data);
     }
