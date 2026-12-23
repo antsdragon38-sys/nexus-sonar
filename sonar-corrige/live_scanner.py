@@ -5,12 +5,16 @@ import math
 import threading
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
+
+if TYPE_CHECKING:
+    StateLock = threading.Lock | threading.RLock
+else:
+    StateLock = Any
 
 logger = logging.getLogger("nexus.scanner")
 
 Regime = Literal["HAUSSIER", "BAISSIER", "NEUTRE", "STALE", "INVALID"]
-StateLock = threading.Lock | threading.RLock
 
 
 @dataclass(frozen=True)
