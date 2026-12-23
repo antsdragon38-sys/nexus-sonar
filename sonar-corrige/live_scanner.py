@@ -38,7 +38,9 @@ def _is_finite_number(value: Any) -> bool:
         return False
 
 
-def _sanitize_value(value: Any) -> Any:
+def _sanitize_value(value: Any, depth: int = 0) -> Any:
+    if depth > 8:
+        return str(value)
     if value is None or isinstance(value, (bool, str, int)):
         return value
     if isinstance(value, float):
@@ -47,9 +49,9 @@ def _sanitize_value(value: Any) -> Any:
         dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc).isoformat()
     if isinstance(value, dict):
-        return {str(k): _sanitize_value(v) for k, v in value.items()}
+        return {str(k): _sanitize_value(v, depth + 1) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_sanitize_value(item) for item in value]
+        return [_sanitize_value(item, depth + 1) for item in value]
     return str(value)
 
 
@@ -81,8 +83,8 @@ def build_snapshot(
     threshold: float = 0.35,
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
-    sym = str(symbol or "N/A")
-    tf = str(timeframe or "N/A")
+    sym = str(symbol or "N/A").strip() or "N/A"
+    tf = str(timeframe or "N/A").strip() or "N/A"
 
     if fetched_at is None:
         return asdict(
@@ -173,6 +175,10 @@ class LiveScanner:
         max_age_sec: float = 120.0,
         state_lock: StateLock | None = None,
     ) -> None:
+        if not isinstance(etat, dict):
+            raise TypeError("etat doit être un dictionnaire")
+        if not callable(fetch_metrics):
+            raise TypeError("fetch_metrics doit être appelable")
         self._etat = etat
         self._fetch_metrics = fetch_metrics
         self._interval_sec = max(5.0, float(interval_sec)) if _is_finite_number(interval_sec) else 30.0
@@ -240,11 +246,13 @@ class LiveScanner:
             self._etat["last_ok_at"] = last_ok_at
             if series:
                 self._etat["marche"] = series
-            logs = list(self._etat.get("logs", []))
+            current_logs = self._etat.get("logs", [])
+            logs = list(current_logs) if isinstance(current_logs, (list, tuple)) else []
             logs.append(log_entry)
             self._etat["logs"] = logs[-100:]
             if snapshot["regime"] in ("HAUSSIER", "BAISSIER"):
-                signaux = list(self._etat.get("signaux", []))
+                current_signaux = self._etat.get("signaux", [])
+                signaux = list(current_signaux) if isinstance(current_signaux, (list, tuple)) else []
                 signaux.append(
                     {
                         "timestamp": snapshot["updated_at"],
