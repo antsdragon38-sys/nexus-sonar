@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import math
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -11,6 +11,7 @@ CSV_PATH = Path("trades_nexus_backtest.csv")
 # Les rendements du backtest incluent DÉJÀ frais et glissement : ne pas les retirer deux fois
 FRAIS_ROUND_TRIP = 0.0030  # 0.1% x2 + 0.05% slippage x2
 MIN_TRADES_STAT = 30
+MIN_AVG_NET_PCT = 0.05
 
 REQUIRED_COLUMNS = {"date", "rendement", "direction", "raison", "type", "symbole"}
 
@@ -22,7 +23,7 @@ def sep(t: str = "") -> None:
         print("=" * 78)
 
 
-def _max_drawdown_compose(rendements: pd.Series) -> tuple[float, bool]:
+def _compositing_path(rendements: pd.Series) -> tuple[float, float, bool]:
     cap = 1.0
     peak = 1.0
     max_dd = 0.0
@@ -34,16 +35,22 @@ def _max_drawdown_compose(rendements: pd.Series) -> tuple[float, bool]:
         if cap <= 0.0:
             ruine = True
             max_dd = -1.0
+            cap = 0.0
             break
         cap = max(0.0, cap * (1.0 + val))
         if cap <= 0.0:
             ruine = True
         if cap > peak:
             peak = cap
-        dd = (cap - peak) / peak if peak > 0 else -1.0
+        dd = (cap - peak) / peak if peak > 0.0 else -1.0
         if dd < max_dd:
             max_dd = dd
-    return max_dd * 100.0, ruine
+    return (cap - 1.0) * 100.0, max_dd * 100.0, ruine
+
+
+def _max_drawdown_compose(rendements: pd.Series) -> tuple[float, bool]:
+    _, max_dd_pct, ruine = _compositing_path(rendements)
+    return max_dd_pct, ruine
 
 
 def charger(csv_path: Path = CSV_PATH) -> pd.DataFrame:
@@ -56,10 +63,11 @@ def charger(csv_path: Path = CSV_PATH) -> pd.DataFrame:
         raise ValueError(f"Colonnes manquantes dans {csv_path} : {sorted(missing)}")
 
     df = df.copy()
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df["date"] = pd.to_datetime(df["date"], utc=True, errors="coerce").dt.tz_localize(None)
     df["rendement"] = pd.to_numeric(df["rendement"], errors="coerce")
     df = df.dropna(subset=["date", "rendement"])
-    df = df[np.isfinite(df["rendement"].to_numpy(dtype=float))].copy()
+    rend_arr = df["rendement"].to_numpy(dtype=float)
+    df = df[np.isfinite(rend_arr)].copy()
 
     df["rendement_net"] = df["rendement"]
     df["win"] = df["rendement_net"] > 0.0
@@ -83,8 +91,7 @@ def stats_globales(df: pd.DataFrame) -> None:
     avg = float(rend.mean() * 100.0)
     med = float(rend.median() * 100.0)
     std = float(rend.std(ddof=1) * 100.0) if n > 1 else 0.0
-    pnl_cumule = float((1.0 + rend).prod() - 1.0)
-    max_dd, ruine = _max_drawdown_compose(rend)
+    pnl_cumule_pct, max_dd, ruine = _compositing_path(rend)
 
     gains_total = float(rend[rend > 0.0].sum())
     pertes_total = float(abs(rend[rend <= 0.0].sum()))
@@ -101,7 +108,7 @@ def stats_globales(df: pd.DataFrame) -> None:
     print(f"Rendement moyen net : {avg:+.3f}% / trade")
     print(f"Médiane             : {med:+.3f}%")
     print(f"Std                 : {std:.3f}%")
-    print(f"PnL cumulé composé  : {pnl_cumule * 100.0:+.1f}%")
+    print(f"PnL cumulé composé  : {pnl_cumule_pct:+.1f}%")
     print(f"Max Drawdown (comp.) : {max_dd:.1f}%{' (RUINE)' if ruine else ''}")
     print(f"Durée période       : {df['date'].min()} → {df['date'].max()}")
 
@@ -157,7 +164,7 @@ def par_type(df: pd.DataFrame) -> None:
             n=("rendement", "size"),
             winrate=("win", lambda x: float(x.mean() * 100.0)),
             avg_net=("rendement_net", lambda x: float(x.mean() * 100.0)),
-            total_net=("rendement_net", lambda x: float(((1.0 + x).prod() - 1.0) * 100.0)),
+            total_net=("rendement_net", lambda x: _compositing_path(x)[0]),
         )
         .round(2)
         .sort_values("total_net", ascending=False)
@@ -177,7 +184,7 @@ def par_symbole(df: pd.DataFrame) -> None:
             n=("rendement", "size"),
             winrate=("win", lambda x: float(x.mean() * 100.0)),
             avg_net=("rendement_net", lambda x: float(x.mean() * 100.0)),
-            total_net=("rendement_net", lambda x: float(((1.0 + x).prod() - 1.0) * 100.0)),
+            total_net=("rendement_net", lambda x: _compositing_path(x)[0]),
         )
         .round(2)
         .sort_values("total_net", ascending=False)
@@ -196,6 +203,7 @@ def temporel(df: pd.DataFrame) -> None:
             n=("rendement", "size"),
             winrate=("win", lambda x: float(x.mean() * 100.0)),
             avg_net=("rendement_net", lambda x: float(x.mean() * 100.0)),
+            total_net=("rendement_net", lambda x: _compositing_path(x)[0]),
         )
         .round(2)
     )
@@ -233,8 +241,6 @@ def test_inversion(df: pd.DataFrame, frais_additionnels_inversion: float = 0.0) 
         print("Aucune donnée.")
         return
 
-    # Approximation empirique : on inverse le signe des rendements observés (incluant timeouts/autres sorties)
-    # sans doubler les frais déjà présents dans le CSV, tout en exposant un scénario de coûts additionnels.
     rend_orig = df["rendement_net"]
     rend_inv_base = -rend_orig
     rend_inv_adj = rend_inv_base - frais_additionnels_inversion
@@ -265,19 +271,32 @@ def verdict_final(df: pd.DataFrame) -> None:
         print("⚪ Aucun trade valide.")
         return
     avg_net = float(df["rendement_net"].mean() * 100.0)
-    pnl_cum = float((1.0 + df["rendement_net"]).prod() - 1.0)
-    if avg_net >= 0.001 and pnl_cum > 0.0:
+    pnl_cum_pct, _, ruine = _compositing_path(df["rendement_net"])
+    if not ruine and avg_net >= MIN_AVG_NET_PCT and pnl_cum_pct > 0.0:
         print("✅ Stratégie profitable sur l'échantillon. Valider hors-échantillon (walk-forward).")
     else:
         print("🔴 Stratégie non profitable en l'état. Revoir le filtre de régime, le sizing ou l'horizon.")
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Diagnostic de backtest Nexus")
+    parser.add_argument("--csv", type=Path, default=CSV_PATH, help="Chemin du CSV de trades")
+    parser.add_argument(
+        "--frais-inversion",
+        type=float,
+        default=0.0,
+        help="Coûts additionnels décimaux à soustraire au test d'inversion",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     print("\n" + "█" * 78)
     print("█  NEXUS — DIAGNOSTIC BACKTEST")
     print("█" * 78)
     try:
-        df = charger()
+        df = charger(args.csv)
     except (FileNotFoundError, ValueError) as exc:
         print(f"Erreur de chargement : {exc}")
         return
@@ -287,7 +306,7 @@ def main() -> None:
     par_symbole(df)
     temporel(df)
     winrate_breakeven(df)
-    test_inversion(df)
+    test_inversion(df, frais_additionnels_inversion=max(0.0, float(args.frais_inversion)))
     verdict_final(df)
     sep("FIN")
 
