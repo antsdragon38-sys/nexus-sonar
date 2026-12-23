@@ -14,6 +14,20 @@ ETAT: dict[str, object] = {
 }
 
 
+def _is_valid_path_token(value: str) -> bool:
+    return bool(value.strip()) and "\x00" not in value
+
+
+def _safe_resolve_file(candidate: Path) -> Optional[Path]:
+    try:
+        resolved = candidate.resolve()
+        if resolved.is_file():
+            return resolved
+    except OSError:
+        return None
+    return None
+
+
 def _resolve_dashboard_path() -> Optional[Path]:
     """Résout le chemin interne par défaut du tableau de bord HTML."""
     base_dir = Path(__file__).resolve().parent
@@ -24,11 +38,9 @@ def _resolve_dashboard_path() -> Optional[Path]:
         Path.cwd() / "dashboard.html",
     )
     for candidate in candidates:
-        try:
-            if candidate.is_file():
-                return candidate.resolve()
-        except OSError:
-            continue
+        resolved = _safe_resolve_file(candidate)
+        if resolved is not None:
+            return resolved
     return None
 
 
@@ -40,40 +52,38 @@ def resolve_dashboard_path(
     base_dir = Path(__file__).resolve().parent
 
     env_raw = os.getenv("SONAR_DASHBOARD_PATH", "").strip()
-    if env_raw and "\x00" not in env_raw:
+    if _is_valid_path_token(env_raw):
         env_path = Path(env_raw)
-        resolved_env = env_path if env_path.is_absolute() else (base_dir / env_path)
-        try:
-            candidate_env = resolved_env.resolve()
-            if candidate_env.is_file():
-                return candidate_env
-        except OSError:
-            pass
+        target = env_path if env_path.is_absolute() else (base_dir / env_path)
+        resolved_env = _safe_resolve_file(target)
+        if resolved_env is not None:
+            return resolved_env
 
     if filename is None and search_dirs is None:
         return _resolve_dashboard_path()
 
     names = (
         [filename.strip()]
-        if isinstance(filename, str) and filename.strip() and "\x00" not in filename
+        if isinstance(filename, str) and _is_valid_path_token(filename)
         else ["dashboard.html", "live_sonar.html", "index.html"]
     )
 
-    directories = (
-        [Path(d) for d in search_dirs if str(d).strip() and "\x00" not in str(d)]
-        if search_dirs is not None
-        else [base_dir, base_dir / "templates", base_dir / "static", Path.cwd()]
-    )
+    directories: list[Path] = []
+    if search_dirs is not None:
+        for directory in search_dirs:
+            raw_dir = str(directory)
+            if not _is_valid_path_token(raw_dir):
+                continue
+            path_dir = Path(raw_dir.strip())
+            directories.append(path_dir if path_dir.is_absolute() else (base_dir / path_dir))
+    else:
+        directories = [base_dir, base_dir / "templates", base_dir / "static", Path.cwd()]
 
     for directory in directories:
-        resolved_dir = directory if directory.is_absolute() else (base_dir / directory)
         for name in names:
-            candidate = resolved_dir / name
-            try:
-                if candidate.is_file():
-                    return candidate.resolve()
-            except OSError:
-                continue
+            resolved = _safe_resolve_file(directory / name)
+            if resolved is not None:
+                return resolved
 
     return None
 
