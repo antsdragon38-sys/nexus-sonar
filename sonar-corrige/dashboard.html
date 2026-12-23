@@ -12,6 +12,8 @@
       --text: #e6edf5;
       --muted: #94a3b8;
       --accent: #38bdf8;
+      --ema21: #f59e0b;
+      --ema200: #a855f7;
       --ok: #22c55e;
       --warn: #f59e0b;
       --err: #ef4444;
@@ -117,6 +119,27 @@
 
     .section-title { margin: 0; font-size: 1rem; }
 
+    .chart-wrap {
+      background: var(--panel);
+      border: 1px solid var(--panel-border);
+      border-radius: 12px;
+      padding: 12px;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 300px;
+    }
+
+    .legend {
+      display: flex;
+      gap: 14px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
     .table-wrap {
       background: var(--panel);
       border: 1px solid var(--panel-border);
@@ -214,7 +237,21 @@
 
     <section class="section">
       <div class="section-header">
-        <h2 class="section-title">Classement actfs (cache glissant)</h2>
+        <h2 class="section-title" id="chart-title">Graphique marché (Close / EMA21 / EMA200)</h2>
+        <div class="legend">
+          <span style="color:#38bdf8;">— Close</span>
+          <span style="color:#f59e0b;">— EMA21</span>
+          <span style="color:#a855f7;">— EMA200</span>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="price-chart" width="1120" height="300"></canvas>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2 class="section-title">Classement actifs (cache glissant)</h2>
         <span class="muted" id="pinned-info">Épinglés : —</span>
       </div>
       <div class="table-wrap">
@@ -225,10 +262,10 @@
               <th>Phase</th>
               <th>Close</th>
               <th>Delta %</th>
-              <th>Vol ratio</th>
-              <th>Range %</th>
-              <th>Score global</th>
-              <th>Risque</th>
+              <th>RSI</th>
+              <th>MACD</th>
+              <th>EMA21</th>
+              <th>EMA200</th>
             </tr>
           </thead>
           <tbody id="eclosions-body">
@@ -268,6 +305,8 @@
     const logsCountEl = document.getElementById("logs-count");
     const lastUpdateEl = document.getElementById("last-update");
     const pinnedInfoEl = document.getElementById("pinned-info");
+    const chartTitleEl = document.getElementById("chart-title");
+    const chartCanvas = document.getElementById("price-chart");
     const eclosionsBodyEl = document.getElementById("eclosions-body");
     const logsOutputEl = document.getElementById("logs-output");
     const rawOutputEl = document.getElementById("raw-output");
@@ -280,9 +319,82 @@
       healthText.textContent = label;
     }
 
-    function renderEclosions(rows) {
+    function drawLine(ctx, series, key, color, minV, maxV, padL, padT, plotW, plotH) {
+      const pts = series
+        .map((row, i) => ({ i, v: Number(row[key]) }))
+        .filter((p) => Number.isFinite(p.v));
+      if (pts.length < 2) return;
+
+      ctx.beginPath();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      pts.forEach((p, idx) => {
+        const x = padL + (p.i / Math.max(1, series.length - 1)) * plotW;
+        const y = padT + (1 - (p.v - minV) / (maxV - minV || 1)) * plotH;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+
+    function renderChart(candles, symbolLabel) {
+      const dpr = window.devicePixelRatio || 1;
+      const cssW = chartCanvas.clientWidth || 1120;
+      const cssH = 300;
+      chartCanvas.width = Math.round(cssW * dpr);
+      chartCanvas.height = Math.round(cssH * dpr);
+
+      const ctx = chartCanvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      chartTitleEl.textContent = `Graphique marché — ${symbolLabel || "ADAUSDT"} (Close / EMA21 / EMA200)`;
+
+      if (!Array.isArray(candles) || candles.length < 2) {
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "14px monospace";
+        ctx.fillText("En attente de bougies (marche)...", 24, cssH / 2);
+        return;
+      }
+
+      const vals = [];
+      for (const row of candles) {
+        for (const k of ["close", "ema21", "ema200"]) {
+          const n = Number(row[k]);
+          if (Number.isFinite(n)) vals.push(n);
+        }
+      }
+      if (vals.length < 2) return;
+
+      const minV = Math.min(...vals);
+      const maxV = Math.max(...vals);
+      const padL = 68, padR = 16, padT = 16, padB = 28;
+      const plotW = Math.max(10, cssW - padL - padR);
+      const plotH = Math.max(10, cssH - padT - padB);
+
+      ctx.strokeStyle = "#233042";
+      ctx.lineWidth = 1;
+      for (let g = 0; g <= 4; g++) {
+        const y = padT + (g / 4) * plotH;
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(cssW - padR, y);
+        ctx.stroke();
+
+        const labelVal = maxV - (g / 4) * (maxV - minV);
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "11px monospace";
+        ctx.fillText(labelVal.toFixed(4), 8, y + 4);
+      }
+
+      drawLine(ctx, candles, "ema200", "#a855f7", minV, maxV, padL, padT, plotW, plotH);
+      drawLine(ctx, candles, "ema21", "#f59e0b", minV, maxV, padL, padT, plotW, plotH);
+      drawLine(ctx, candles, "close", "#38bdf8", minV, maxV, padL, padT, plotW, plotH);
+    }
+
+    function renderMarcheRows(candles, symbolLabel) {
       eclosionsBodyEl.textContent = "";
-      if (!Array.isArray(rows) || rows.length === 0) {
+      if (!Array.isArray(candles) || candles.length === 0) {
         const tr = document.createElement("tr");
         const td = document.createElement("td");
         td.colSpan = 8;
@@ -293,30 +405,37 @@
         return;
       }
 
-      for (const row of rows.slice(0, 50)) {
+      const recent = candles.slice(-20).reverse();
+      recent.forEach((row, idx, arr) => {
+        const prev = arr[idx + 1];
+        const close = Number(row.close);
+        const prevClose = prev ? Number(prev.close) : NaN;
+        const delta = Number.isFinite(close) && Number.isFinite(prevClose) && prevClose !== 0
+          ? ((close - prevClose) / prevClose) * 100
+          : Number(row.delta_pct ?? NaN);
+
         const tr = document.createElement("tr");
-        const delta = Number(row.delta_pct ?? 0);
         const cells = [
-          String(row.symbol ?? "—"),
-          String(row.phase ?? "—"),
-          String(row.close ?? "—"),
+          String(row.symbol ?? symbolLabel ?? "ADAUSDT"),
+          String(row.phase ?? (Number.isFinite(delta) ? (delta >= 0 ? "BULL" : "BEAR") : "—")),
+          Number.isFinite(close) ? close.toFixed(4) : "—",
           Number.isFinite(delta) ? (delta >= 0 ? "+" : "") + delta.toFixed(2) + "%" : "—",
-          row.vol_ratio != null ? String(row.vol_ratio) + "x" : "—",
-          row.range_pct != null ? String(row.range_pct) + "%" : "—",
-          row.score_global != null ? String(row.score_global) : "—",
-          String(row.risk_flag ?? "OK"),
+          row.rsi != null ? Number(row.rsi).toFixed(1) : "—",
+          row.macd != null ? Number(row.macd).toFixed(5) : "—",
+          row.ema21 != null ? Number(row.ema21).toFixed(4) : "—",
+          row.ema200 != null ? Number(row.ema200).toFixed(4) : "—",
         ];
 
-        cells.forEach((val, idx) => {
+        cells.forEach((val, cIdx) => {
           const td = document.createElement("td");
           td.textContent = val;
-          if (idx === 3 && Number.isFinite(delta)) {
+          if (cIdx === 3 && Number.isFinite(delta)) {
             td.className = delta >= 0 ? "pos" : "neg";
           }
           tr.appendChild(td);
         });
         eclosionsBodyEl.appendChild(tr);
-      }
+      });
     }
 
     function renderLogs() {
@@ -342,9 +461,8 @@
         }
         const data = await res.json();
         if (data && data.status === "ok") {
-          const cached = data.cached_symbols ?? 0;
-          const univ = data.universe_size ?? 0;
-          setHealthBadge("ok", `OK (${cached}/${univ})`);
+          const running = data.scanner_running ? "LIVE" : "IDLE";
+          setHealthBadge(data.scanner_running ? "ok" : "warn", running);
         } else {
           setHealthBadge("warn", "Dégradé");
         }
@@ -360,24 +478,33 @@
         const data = await res.json();
 
         const statusVal = data.scan_status ?? data.status ?? "inconnu";
-        const regimeVal = data.regime ? ` (${data.regime})` : "";
-        etatStatusEl.textContent = String(statusVal) + regimeVal;
+        etatStatusEl.textContent = String(statusVal);
 
-        const rot = data.rotation || {};
-        const idx = (rot.last_batch_index ?? 0) + 1;
-        const tot = Math.max(1, rot.last_batch_total ?? rot.batch_total ?? 1);
-        const univ = rot.universe_size ?? 0;
-        rotationInfoEl.textContent = `Lot ${idx}/${tot} · ${univ}`;
+        const stats = data.scanner_stats || {};
+        const cycles = stats.cycles ?? stats.runs ?? "—";
+        rotationInfoEl.textContent = `Cycles: ${cycles}`;
 
-        const pinned = Array.isArray(rot.pinned_symbols) && rot.pinned_symbols.length
-          ? rot.pinned_symbols.join(", ")
-          : "—";
-        pinnedInfoEl.textContent = "Épinglés : " + pinned;
+        let ageLabel = "—";
+        if (data.age_sec != null) {
+          ageLabel = `${data.age_sec}s`;
+        } else if (data.last_ok_at) {
+          const diffSec = Math.max(0, Math.round((Date.now() - Date.parse(data.last_ok_at)) / 1000));
+          if (Number.isFinite(diffSec)) ageLabel = `${diffSec}s`;
+        }
+        ageSecEl.textContent = ageLabel;
 
-        ageSecEl.textContent = data.age_sec != null ? `${data.age_sec}s` : "—";
-
-        renderEclosions(data.eclosions);
         latestLogs = Array.isArray(data.logs) ? data.logs : [];
+        const symMatch = latestLogs.length ? String(latestLogs[latestLogs.length - 1]).match(/\b[A-Z0-9]+USDT\b/) : null;
+        const symbolLabel = (data.snapshot && data.snapshot.symbol) || (symMatch ? symMatch[0] : "ADAUSDT");
+        pinnedInfoEl.textContent = "Actif : " + symbolLabel;
+
+        const candles = Array.isArray(data.marche) && data.marche.length
+          ? data.marche
+          : (Array.isArray(data.eclosions) ? data.eclosions : []);
+
+        renderChart(candles, symbolLabel);
+        renderMarcheRows(candles, symbolLabel);
+
         rawOutputEl.textContent = JSON.stringify(data, null, 2);
         renderLogs();
         lastUpdateEl.textContent = new Date().toLocaleTimeString("fr-FR");
@@ -405,6 +532,14 @@
     btnRefresh.addEventListener("click", refreshAll);
     pollSelect.addEventListener("change", configurePolling);
     logFilterInput.addEventListener("input", renderLogs);
+    window.addEventListener("resize", () => {
+      const raw = rawOutputEl.textContent;
+      try {
+        const d = JSON.parse(raw);
+        const c = Array.isArray(d.marche) ? d.marche : [];
+        renderChart(c, (d.snapshot && d.snapshot.symbol) || "ADAUSDT");
+      } catch (_e) {}
+    });
 
     refreshAll();
     configurePolling();
