@@ -19,9 +19,7 @@
       --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
 
-    * {
-      box-sizing: border-box;
-    }
+    * { box-sizing: border-box; }
 
     body {
       margin: 0;
@@ -32,7 +30,7 @@
     }
 
     .container {
-      max-width: 1080px;
+      max-width: 1180px;
       margin: 0 auto;
       padding: 24px 16px 48px;
     }
@@ -46,28 +44,12 @@
       margin-bottom: 20px;
     }
 
-    h1 {
-      margin: 0;
-      font-size: 1.4rem;
-      letter-spacing: 0.01em;
-    }
+    h1 { margin: 0; font-size: 1.4rem; letter-spacing: 0.01em; }
+    .subtitle { margin: 2px 0 0; color: var(--muted); font-size: 0.9rem; }
 
-    .subtitle {
-      margin: 2px 0 0;
-      color: var(--muted);
-      font-size: 0.9rem;
-    }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
-    .controls {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
-
-    button,
-    input,
-    select {
+    button, input, select {
       background: var(--panel);
       color: var(--text);
       border: 1px solid var(--panel-border);
@@ -76,18 +58,12 @@
       font-size: 0.9rem;
     }
 
-    button {
-      cursor: pointer;
-      font-weight: 600;
-    }
-
-    button:hover {
-      border-color: var(--accent);
-    }
+    button { cursor: pointer; font-weight: 600; }
+    button:hover { border-color: var(--accent); }
 
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
       gap: 12px;
       margin-bottom: 16px;
     }
@@ -101,14 +77,14 @@
 
     .card-label {
       color: var(--muted);
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       text-transform: uppercase;
       letter-spacing: 0.06em;
     }
 
     .card-value {
       margin-top: 6px;
-      font-size: 1.15rem;
+      font-size: 1.1rem;
       font-weight: 700;
       font-family: var(--mono);
     }
@@ -123,20 +99,12 @@
       border: 1px solid var(--panel-border);
     }
 
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--muted);
-    }
-
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
     .dot.ok { background: var(--ok); }
     .dot.warn { background: var(--warn); }
     .dot.err { background: var(--err); }
 
-    .section {
-      margin-top: 16px;
-    }
+    .section { margin-top: 18px; }
 
     .section-header {
       display: flex;
@@ -147,10 +115,25 @@
       margin-bottom: 8px;
     }
 
-    .section-title {
-      margin: 0;
-      font-size: 1rem;
+    .section-title { margin: 0; font-size: 1rem; }
+
+    .table-wrap {
+      background: var(--panel);
+      border: 1px solid var(--panel-border);
+      border-radius: 12px;
+      overflow-x: auto;
     }
+
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--panel-border);
+      text-align: left;
+      white-space: nowrap;
+      font-family: var(--mono);
+    }
+    th { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; }
+    tr:last-child td { border-bottom: none; }
 
     pre {
       margin: 0;
@@ -159,17 +142,16 @@
       border-radius: 12px;
       padding: 14px;
       font-family: var(--mono);
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       overflow: auto;
-      max-height: 360px;
+      max-height: 340px;
       white-space: pre-wrap;
       word-break: break-word;
     }
 
-    .muted {
-      color: var(--muted);
-      font-size: 0.85rem;
-    }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .pos { color: var(--ok); }
+    .neg { color: var(--err); }
   </style>
 </head>
 <body>
@@ -177,7 +159,7 @@
     <header>
       <div>
         <h1>Nexus Sonar</h1>
-        <p class="subtitle">Supervision temps réel de l'état et des journaux</p>
+        <p class="subtitle">Supervision temps réel — rotation spot, alertes et journaux</p>
       </div>
       <div class="controls">
         <button id="btn-refresh" type="button">Actualiser</button>
@@ -210,6 +192,16 @@
       </div>
 
       <div class="card">
+        <div class="card-label">Rotation / Univers</div>
+        <div class="card-value" id="rotation-info">—</div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">Âge scan</div>
+        <div class="card-value" id="age-sec">—</div>
+      </div>
+
+      <div class="card">
         <div class="card-label">Entrées de journal</div>
         <div class="card-value" id="logs-count">0</div>
       </div>
@@ -219,6 +211,32 @@
         <div class="card-value" id="last-update">—</div>
       </div>
     </div>
+
+    <section class="section">
+      <div class="section-header">
+        <h2 class="section-title">Classement actfs (cache glissant)</h2>
+        <span class="muted" id="pinned-info">Épinglés : —</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Symbole</th>
+              <th>Phase</th>
+              <th>Close</th>
+              <th>Delta %</th>
+              <th>Vol ratio</th>
+              <th>Range %</th>
+              <th>Score global</th>
+              <th>Risque</th>
+            </tr>
+          </thead>
+          <tbody id="eclosions-body">
+            <tr><td colspan="8" class="muted">En attente de données...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
 
     <section class="section">
       <div class="section-header">
@@ -245,8 +263,12 @@
     const healthDot = document.getElementById("health-dot");
     const healthText = document.getElementById("health-text");
     const etatStatusEl = document.getElementById("etat-status");
+    const rotationInfoEl = document.getElementById("rotation-info");
+    const ageSecEl = document.getElementById("age-sec");
     const logsCountEl = document.getElementById("logs-count");
     const lastUpdateEl = document.getElementById("last-update");
+    const pinnedInfoEl = document.getElementById("pinned-info");
+    const eclosionsBodyEl = document.getElementById("eclosions-body");
     const logsOutputEl = document.getElementById("logs-output");
     const rawOutputEl = document.getElementById("raw-output");
 
@@ -256,6 +278,45 @@
     function setHealthBadge(state, label) {
       healthDot.className = "dot " + state;
       healthText.textContent = label;
+    }
+
+    function renderEclosions(rows) {
+      eclosionsBodyEl.textContent = "";
+      if (!Array.isArray(rows) || rows.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 8;
+        td.className = "muted";
+        td.textContent = "Aucun symbole analysé pour le moment.";
+        tr.appendChild(td);
+        eclosionsBodyEl.appendChild(tr);
+        return;
+      }
+
+      for (const row of rows.slice(0, 50)) {
+        const tr = document.createElement("tr");
+        const delta = Number(row.delta_pct ?? 0);
+        const cells = [
+          String(row.symbol ?? "—"),
+          String(row.phase ?? "—"),
+          String(row.close ?? "—"),
+          Number.isFinite(delta) ? (delta >= 0 ? "+" : "") + delta.toFixed(2) + "%" : "—",
+          row.vol_ratio != null ? String(row.vol_ratio) + "x" : "—",
+          row.range_pct != null ? String(row.range_pct) + "%" : "—",
+          row.score_global != null ? String(row.score_global) : "—",
+          String(row.risk_flag ?? "OK"),
+        ];
+
+        cells.forEach((val, idx) => {
+          const td = document.createElement("td");
+          td.textContent = val;
+          if (idx === 3 && Number.isFinite(delta)) {
+            td.className = delta >= 0 ? "pos" : "neg";
+          }
+          tr.appendChild(td);
+        });
+        eclosionsBodyEl.appendChild(tr);
+      }
     }
 
     function renderLogs() {
@@ -281,7 +342,9 @@
         }
         const data = await res.json();
         if (data && data.status === "ok") {
-          setHealthBadge("ok", "OK");
+          const cached = data.cached_symbols ?? 0;
+          const univ = data.universe_size ?? 0;
+          setHealthBadge("ok", `OK (${cached}/${univ})`);
         } else {
           setHealthBadge("warn", "Dégradé");
         }
@@ -293,11 +356,27 @@
     async function fetchEtat() {
       try {
         const res = await fetch("/api/etat", { cache: "no-store" });
-        if (!res.ok) {
-          throw new Error("HTTP " + res.status);
-        }
+        if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
-        etatStatusEl.textContent = String(data.status ?? "inconnu");
+
+        const statusVal = data.scan_status ?? data.status ?? "inconnu";
+        const regimeVal = data.regime ? ` (${data.regime})` : "";
+        etatStatusEl.textContent = String(statusVal) + regimeVal;
+
+        const rot = data.rotation || {};
+        const idx = (rot.last_batch_index ?? 0) + 1;
+        const tot = Math.max(1, rot.last_batch_total ?? rot.batch_total ?? 1);
+        const univ = rot.universe_size ?? 0;
+        rotationInfoEl.textContent = `Lot ${idx}/${tot} · ${univ}`;
+
+        const pinned = Array.isArray(rot.pinned_symbols) && rot.pinned_symbols.length
+          ? rot.pinned_symbols.join(", ")
+          : "—";
+        pinnedInfoEl.textContent = "Épinglés : " + pinned;
+
+        ageSecEl.textContent = data.age_sec != null ? `${data.age_sec}s` : "—";
+
+        renderEclosions(data.eclosions);
         latestLogs = Array.isArray(data.logs) ? data.logs : [];
         rawOutputEl.textContent = JSON.stringify(data, null, 2);
         renderLogs();
