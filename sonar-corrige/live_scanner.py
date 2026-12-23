@@ -10,6 +10,7 @@ from typing import Any, Callable, Literal
 logger = logging.getLogger("nexus.scanner")
 
 Regime = Literal["HAUSSIER", "BAISSIER", "NEUTRE", "STALE", "INVALID"]
+StateLock = threading.Lock | threading.RLock
 
 
 @dataclass(frozen=True)
@@ -33,14 +34,35 @@ def _is_finite_number(value: Any) -> bool:
         return False
 
 
+def _sanitize_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    if isinstance(value, dict):
+        return {str(k): _sanitize_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_value(item) for item in value]
+    return str(value)
+
+
 def _sanitize_series(series: Any) -> list[dict[str, Any]]:
     if not isinstance(series, list):
         return []
     cleaned: list[dict[str, Any]] = []
     for item in series[-120:]:
         if isinstance(item, dict):
-            cleaned.append(dict(item))
+            cleaned.append({str(k): _sanitize_value(v) for k, v in item.items()})
     return cleaned
+
+
+def _to_utc_datetime(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def build_snapshot(
@@ -72,7 +94,7 @@ def build_snapshot(
             )
         )
 
-    ts = fetched_at if fetched_at.tzinfo else fetched_at.replace(tzinfo=timezone.utc)
+    ts = _to_utc_datetime(fetched_at)
     age_sec = max(0.0, (now - ts).total_seconds())
     max_age = float(max_age_sec) if _is_finite_number(max_age_sec) and float(max_age_sec) > 0 else 120.0
 
@@ -145,13 +167,14 @@ class LiveScanner:
         fetch_metrics: Callable[[], tuple[str, str, float | None, float | None, list[dict[str, Any]]]],
         interval_sec: float = 30.0,
         max_age_sec: float = 120.0,
-        state_lock: threading.Lock | None = None,
+        state_lock: StateLock | None = None,
     ) -> None:
         self._etat = etat
         self._fetch_metrics = fetch_metrics
         self._interval_sec = max(5.0, float(interval_sec)) if _is_finite_number(interval_sec) else 30.0
         self._max_age_sec = max(10.0, float(max_age_sec)) if _is_finite_number(max_age_sec) else 120.0
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._state_lock = state_lock
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -159,7 +182,8 @@ class LiveScanner:
         self._last_ok_at: str | None = None
 
     def is_running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        with self._lifecycle_lock:
+            return self._thread is not None and self._thread.is_alive()
 
     def run_once(self) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
@@ -236,20 +260,29 @@ class LiveScanner:
         return snapshot
 
     def start(self) -> None:
-        if self.is_running():
-            return
-        self._stop_event.clear()
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
 
-        def _loop() -> None:
-            while not self._stop_event.is_set():
-                self.run_once()
-                if self._stop_event.wait(self._interval_sec):
-                    break
+            def _loop() -> None:
+                while not self._stop_event.is_set():
+                    self.run_once()
+                    if self._stop_event.wait(self._interval_sec):
+                        break
 
-        self._thread = threading.Thread(target=_loop, name="nexus-live-scanner", daemon=True)
-        self._thread.start()
+            thread = threading.Thread(target=_loop, name="nexus-live-scanner", daemon=True)
+            thread.start()
+            self._thread = thread
 
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
+    def stop(self, timeout: float = 5.0) -> None:
+        with self._lifecycle_lock:
+            self._stop_event.set()
+            thread = self._thread
+            if thread is None:
+                return
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                logger.warning("Le thread LiveScanner n'a pas termine dans le delai imparti (%.1fs).", timeout)
+            else:
+                self._thread = None
