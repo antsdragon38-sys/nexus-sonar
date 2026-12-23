@@ -425,12 +425,6 @@
       return Number.isFinite(n) ? n.toFixed(d) : "—";
     };
 
-    const escapeHtml = (s) => String(s ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-
     const makeMono = (text) => {
       const span = document.createElement("span");
       span.className = "mono-tok";
@@ -446,9 +440,19 @@
       ].filter(Boolean))).sort();
 
       const currentVal = state.selectedSymbol || "";
-      const optionsHtml = ['<option value="">Auto (Top)</option>']
-        .concat(symbols.map((sym) => `<option value="${escapeHtml(sym)}">${escapeHtml(sym)}</option>`));
-      sel.innerHTML = optionsHtml.join("");
+      const frag = document.createDocumentFragment();
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "";
+      autoOpt.textContent = "Auto (Top)";
+      frag.appendChild(autoOpt);
+
+      for (const sym of symbols) {
+        const opt = document.createElement("option");
+        opt.value = String(sym);
+        opt.textContent = String(sym);
+        frag.appendChild(opt);
+      }
+      sel.replaceChildren(frag);
       sel.value = symbols.includes(currentVal) ? currentVal : "";
     }
 
@@ -478,8 +482,11 @@
         ? `top: ${pepites[0].symbol} (${fmtNum(pepites[0].score_global, 3)}) · seuil ${seuil}`
         : `aucune cassure (seuil ${seuil})`;
 
+      const avgMs = Number(stats.avg_cycle_ms);
       document.getElementById("kpiCycles").textContent = String(stats.cycles ?? 0);
-      document.getElementById("kpiCache").textContent = `cache: ${stats.cached_symbols ?? 0}/${stats.universe_size ?? 0}`;
+      document.getElementById("kpiCache").textContent =
+        `cache: ${stats.cached_symbols ?? 0}/${stats.universe_size ?? 0}` +
+        (Number.isFinite(avgMs) ? ` · ${avgMs.toFixed(0)}ms` : "");
 
       const lotIdx = Number(rot.last_batch_index ?? 0) + 1;
       const lotTot = Number(rot.last_batch_total ?? 1);
@@ -534,50 +541,82 @@
       }
 
       const q = state.search.trim().toUpperCase();
-      let rows = eclosions.filter((r) => {
-        if (!r || typeof r !== "object") return false;
-        if (state.filterPhase === "ECLOSION" && r.phase !== "ECLOSION") return false;
-        if (state.filterPhase === "RADAR" && r.phase !== "RADAR") return false;
-        if (q && !String(r.symbol || "").toUpperCase().includes(q)) return false;
-        return true;
-      });
-
-      rows = rows.slice().sort((a, b) => {
-        const k = state.sortKey;
-        const va = a[k];
-        const vb = b[k];
-        if (k === "symbol" || k === "phase" || k === "risk_flag") {
-          return String(va || "").localeCompare(String(vb || "")) * state.sortDir;
-        }
-        const na = Number.isFinite(Number(va)) ? Number(va) : -Infinity;
-        const nb = Number.isFinite(Number(vb)) ? Number(vb) : -Infinity;
-        return (na - nb) * state.sortDir;
-      });
+      const rows = eclosions
+        .filter((r) => r && typeof r === "object")
+        .filter((r) => {
+          if (state.filterPhase === "ECLOSION" && r.phase !== "ECLOSION") return false;
+          if (state.filterPhase === "RADAR" && r.phase !== "RADAR") return false;
+          if (q && !String(r.symbol || "").toUpperCase().includes(q)) return false;
+          return true;
+        })
+        .slice()
+        .sort((a, b) => {
+          const k = state.sortKey;
+          const va = a[k];
+          const vb = b[k];
+          if (k === "symbol" || k === "phase" || k === "risk_flag") {
+            return String(va || "").localeCompare(String(vb || "")) * state.sortDir;
+          }
+          const na = Number.isFinite(Number(va)) ? Number(va) : -Infinity;
+          const nb = Number.isFinite(Number(vb)) ? Number(vb) : -Infinity;
+          return (na - nb) * state.sortDir;
+        });
 
       const tbody = document.getElementById("radarBody");
       if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="muted">Aucun actif ne correspond au filtre.</td></tr>';
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 7;
+        td.className = "muted";
+        td.textContent = "Aucun actif ne correspond au filtre.";
+        tr.appendChild(td);
+        tbody.replaceChildren(tr);
         return;
       }
 
-      tbody.innerHTML = rows.map((r) => {
+      const frag = document.createDocumentFragment();
+      for (const r of rows) {
+        const tr = document.createElement("tr");
+        tr.dataset.symbol = String(r.symbol || "");
+        if (r.symbol === activeSym) tr.className = "selected";
+
+        const tdSym = document.createElement("td");
+        const strong = document.createElement("strong");
+        strong.textContent = String(r.symbol || "—");
+        tdSym.appendChild(strong);
+
+        const phase = String(r.phase || "NEUTRE");
+        const tdPhase = document.createElement("td");
+        const bPhase = document.createElement("span");
+        bPhase.className = `badge ${phase}`;
+        bPhase.textContent = phase;
+        tdPhase.appendChild(bPhase);
+
+        const tdScore = document.createElement("td");
+        tdScore.textContent = fmtNum(r.score_global, 4);
+
         const delta = Number(r.delta_pct);
-        const deltaCls = Number.isFinite(delta) ? (delta >= 0 ? "pos" : "neg") : "muted";
-        const selectedCls = r.symbol === activeSym ? "selected" : "";
-        const phase = escapeHtml(r.phase || "NEUTRE");
-        const flag = escapeHtml(r.risk_flag || "OK");
-        return `
-          <tr class="${selectedCls}" data-symbol="${escapeHtml(r.symbol)}">
-            <td><strong>${escapeHtml(r.symbol)}</strong></td>
-            <td><span class="badge ${phase}">${phase}</span></td>
-            <td>${fmtNum(r.score_global, 4)}</td>
-            <td class="${deltaCls}">${Number.isFinite(delta) ? (delta >= 0 ? "+" : "") + delta.toFixed(2) + "%" : "—"}</td>
-            <td>${fmtNum(r.vol_ratio, 2)}x</td>
-            <td>${fmtNum(r.range_pct, 2)}%</td>
-            <td><span class="badge flag-${flag}">${flag}</span></td>
-          </tr>
-        `;
-      }).join("");
+        const tdDelta = document.createElement("td");
+        tdDelta.className = Number.isFinite(delta) ? (delta >= 0 ? "pos" : "neg") : "muted";
+        tdDelta.textContent = Number.isFinite(delta) ? `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}%` : "—";
+
+        const tdVol = document.createElement("td");
+        tdVol.textContent = `${fmtNum(r.vol_ratio, 2)}x`;
+
+        const tdRange = document.createElement("td");
+        tdRange.textContent = `${fmtNum(r.range_pct, 2)}%`;
+
+        const flag = String(r.risk_flag || "OK");
+        const tdFlag = document.createElement("td");
+        const bFlag = document.createElement("span");
+        bFlag.className = `badge flag-${flag}`;
+        bFlag.textContent = flag;
+        tdFlag.appendChild(bFlag);
+
+        tr.append(tdSym, tdPhase, tdScore, tdDelta, tdVol, tdRange, tdFlag);
+        frag.appendChild(tr);
+      }
+      tbody.replaceChildren(frag);
     }
 
     function renderChartAndMeta(data) {
@@ -596,7 +635,11 @@
       document.getElementById("mBuyP").textContent = last.buy_pressure !== null && last.buy_pressure !== undefined
         ? `${(Number(last.buy_pressure) * 100).toFixed(1)}%`
         : "—";
-      document.getElementById("mReason").textContent = snap.reason || "—";
+
+      const plan = snap.paper_plan;
+      document.getElementById("mReason").textContent = plan && plan.eligible
+        ? `SIM $${plan.suggested_notional_usd} (SL ${plan.stop_dist_pct}%)`
+        : (snap.reason_detail || snap.reason || "—");
 
       const canvas = document.getElementById("priceCanvas");
       const ctx = canvas.getContext("2d");
@@ -671,7 +714,18 @@
         box.textContent = "Aucune entrée.";
         return;
       }
-      box.innerHTML = logs.slice().reverse().map((line) => `<div>${escapeHtml(line)}</div>`).join("");
+      const frag = document.createDocumentFragment();
+      for (const line of logs.slice().reverse()) {
+        const div = document.createElement("div");
+        div.textContent = String(line ?? "");
+        frag.appendChild(div);
+      }
+      box.replaceChildren(frag);
+    }
+
+    function getPollIntervalMs() {
+      if (!state.autoRefresh) return 0;
+      return document.hidden ? 30000 : 15000;
     }
 
     async function fetchEtat() {
@@ -712,8 +766,9 @@
 
     function resetAutoTimer() {
       if (state.timerId) clearInterval(state.timerId);
-      if (state.autoRefresh) {
-        state.timerId = setInterval(fetchEtat, 15000);
+      const ms = getPollIntervalMs();
+      if (ms > 0) {
+        state.timerId = setInterval(fetchEtat, ms);
       }
     }
 
@@ -762,6 +817,8 @@
       e.target.classList.toggle("active", state.autoRefresh);
       resetAutoTimer();
     });
+
+    document.addEventListener("visibilitychange", resetAutoTimer);
 
     fetchEtat();
     resetAutoTimer();
