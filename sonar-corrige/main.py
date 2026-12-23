@@ -1,8 +1,21 @@
+from __future__ import annotations
+
 import argparse
+from typing import List
 
 from backtest_labo import run_backtest, run_labo
 from config import DUREE_MAX_BOUGIES, SYMBOLES_DEFAUT
-from live_scanner import lancer_live
+
+
+def _normaliser_symboles(symboles: List[str]) -> List[str]:
+    propres: List[str] = []
+    vus = set()
+    for s in symboles:
+        sym = str(s).strip().upper()
+        if sym and sym not in vus:
+            vus.add(sym)
+            propres.append(sym)
+    return propres
 
 
 def main() -> None:
@@ -16,18 +29,30 @@ def main() -> None:
     parser.add_argument("--une-fois", action="store_true", help="mode live : un seul scan puis arrêt")
     args = parser.parse_args()
 
+    if args.jours <= 0:
+        parser.error("--jours doit être strictement positif.")
+    if args.duree <= 0:
+        parser.error("--duree doit être strictement positif.")
+    if args.frais < 0 or args.glissement < 0:
+        parser.error("--frais et --glissement doivent être positifs ou nuls.")
+
+    symboles = _normaliser_symboles(list(args.symboles))
+    if not symboles and args.mode in ("backtest", "labo", "explorer"):
+        parser.error("Aucun symbole valide fourni.")
+
     if args.mode == "test":
         from selftest import lancer_test
         lancer_test()
     elif args.mode == "explorer":
         from explorateur import explorer
-        explorer(args.jours, args.symboles, args.frais, args.glissement, args.duree)
+        explorer(args.jours, symboles, args.frais, args.glissement, args.duree)
     elif args.mode == "live":
+        from live_scanner import lancer_live
         lancer_live(args.une_fois)
     elif args.mode == "backtest":
-        run_backtest(args.jours, args.symboles, args.frais, args.glissement, args.duree)
+        run_backtest(args.jours, symboles, args.frais, args.glissement, args.duree)
     elif args.mode == "labo":
-        run_labo(args.jours, args.symboles, args.frais, args.glissement)
+        run_labo(args.jours, symboles, args.frais, args.glissement)
 
 
 if __name__ == "__main__":
