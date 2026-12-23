@@ -55,7 +55,6 @@ def _fallback_dashboard_html() -> str:
     return content
 
 
-# Importation du socle Flask et de l'état partagé depuis dashboard.py
 try:
     from dashboard import app as _dashboard_app
 except ImportError as exc:
@@ -208,32 +207,101 @@ def _append_diag_log(message: str) -> None:
             ETAT["logs"] = logs[-100:]
 
 
-def _compute_metrics_from_closes(closes: list[float]) -> tuple[float | None, float | None]:
-    """Calcule trend_norm et momentum_norm bornés dans [-1, 1] à partir de clôtures."""
-    if len(closes) < 5:
-        return None, None
+def _compute_ema(values: list[float], period: int) -> float:
+    """Calcule une EMA sans dépendance externe."""
+    alpha = 2.0 / (period + 1.0)
+    ema = values[0]
+    for v in values[1:]:
+        ema = alpha * v + (1.0 - alpha) * ema
+    return ema
+
+
+def _compute_eclosion_metrics(
+    series: list[dict[str, Any]],
+) -> tuple[float | None, float | None, dict[str, Any]]:
+    """
+    Calcule trend_norm, momentum_norm et les métriques d'éclosion (squeeze, volume_ratio,
+    breakout_pct, phase, risk_flag) à partir d'une série OHLCV.
+    """
+    closes = [c for item in series if (c := _to_finite_float(item.get("close"))) is not None]
+    highs = [h for item in series if (h := _to_finite_float(item.get("high"))) is not None]
+    lows = [l for item in series if (l := _to_finite_float(item.get("low"))) is not None]
+    volumes = [v for item in series if (v := _to_finite_float(item.get("volume"))) is not None]
+
+    if len(closes) < 12:
+        return None, None, {"phase": "INSUFFISANT", "risk_flag": "DATA_GAP"}
+
     last_close = closes[-1]
-    if last_close <= 0:
-        return None, None
+    if last_close <= 0.0:
+        return None, None, {"phase": "INVALID_PRICE", "risk_flag": "DATA_GAP"}
 
-    fast_window = closes[-min(len(closes), 10) :]
-    slow_window = closes[-min(len(closes), 30) :]
-    ema_fast = sum(fast_window) / len(fast_window)
-    ema_slow = sum(slow_window) / len(slow_window)
+    ema_fast = _compute_ema(closes[-min(len(closes), 12) :], period=12)
+    ema_slow = _compute_ema(closes[-min(len(closes), 36) :], period=36)
+    trend_raw = (ema_fast - ema_slow) / ema_slow if ema_slow > 0.0 else 0.0
 
-    trend_raw = (ema_fast - ema_slow) / ema_slow if ema_slow > 0 else 0.0
-    mom_base = closes[-min(len(closes), 6)]
-    mom_raw = (last_close - mom_base) / mom_base if mom_base > 0 else 0.0
+    mom_lookback = min(len(closes) - 1, 6)
+    mom_base = closes[-1 - mom_lookback]
+    mom_raw = (last_close - mom_base) / mom_base if mom_base > 0.0 else 0.0
 
+    # Compression / expansion de volatilité (range récent vs historique)
+    window_highs = highs[-20:] if len(highs) >= 20 else highs
+    window_lows = lows[-20:] if len(lows) >= 20 else lows
+    range_pct = 0.0
+    if window_highs and window_lows and len(window_highs) == len(window_lows):
+        max_h = max(window_highs)
+        min_l = min(window_lows)
+        if min_l > 0.0:
+            range_pct = (max_h - min_l) / min_l
+
+    prior_high = max(closes[-21:-1]) if len(closes) > 20 else max(closes[:-1])
+    prior_low = min(closes[-21:-1]) if len(closes) > 20 else min(closes[:-1])
+    breakout_up = last_close > prior_high if prior_high > 0.0 else False
+    breakdown_dn = last_close < prior_low if prior_low > 0.0 else False
+
+    vol_ratio = 1.0
+    if len(volumes) >= 20:
+        vol_avg = sum(volumes[-21:-1]) / 20.0
+        if vol_avg > 0.0:
+            vol_ratio = volumes[-1] / vol_avg
+
+    squeeze_active = range_pct < 0.035
+    volume_spike = vol_ratio >= 1.8
+
+    if breakout_up and volume_spike:
+        phase = "ECLOSION_HAUSS"
+    elif breakdown_dn and volume_spike:
+        phase = "ECLOSION_BAISS"
+    elif squeeze_active:
+        phase = "COMPRESSION"
+    else:
+        phase = "ACTIF"
+
+    risk_flag = "OK"
+    if len(volumes) >= 5 and sum(volumes[-5:]) <= 0.0:
+        risk_flag = "LOW_LIQUIDITY"
+    elif abs(mom_raw) > 0.15 and not volume_spike:
+        risk_flag = "LOW_VOLUME_SPIKE"
+
+    boost = 1.25 if volume_spike else 1.0
     trend_norm = max(-1.0, min(1.0, trend_raw * 40.0))
-    momentum_norm = max(-1.0, min(1.0, mom_raw * 30.0))
-    return round(trend_norm, 4), round(momentum_norm, 4)
+    momentum_norm = max(-1.0, min(1.0, mom_raw * 30.0 * boost))
+
+    telemetry = {
+        "phase": phase,
+        "risk_flag": risk_flag,
+        "range_pct": round(range_pct * 100.0, 2),
+        "vol_ratio": round(vol_ratio, 2),
+        "squeeze": squeeze_active,
+        "breakout_up": breakout_up,
+        "breakdown_dn": breakdown_dn,
+    }
+    return round(trend_norm, 4), round(momentum_norm, 4), telemetry
 
 
 def _fetch_binance_klines(
     symbol: str,
     timeframe: str,
-    limit: int = 60,
+    limit: int = 80,
     timeout_sec: float = 8.0,
 ) -> list[dict[str, Any]]:
     """Récupère les bougies publiques Binance Spot (avec repli sur data-api.binance.vision)."""
@@ -241,7 +309,7 @@ def _fetch_binance_klines(
         {
             "symbol": symbol.upper(),
             "interval": timeframe,
-            "limit": max(10, min(limit, 200)),
+            "limit": max(20, min(limit, 200)),
         }
     )
     endpoints = (
@@ -253,7 +321,7 @@ def _fetch_binance_klines(
     for url in endpoints:
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "NexusSonar/1.0 (+https://mon-sonar-1.onrender.com)"},
+            headers={"User-Agent": "NexusSonar/1.1 (+https://mon-sonar-1.onrender.com)"},
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
@@ -263,12 +331,13 @@ def _fetch_binance_klines(
                 continue
             series: list[dict[str, Any]] = []
             for row in rows:
-                if not isinstance(row, list) or len(row) < 5:
+                if not isinstance(row, list) or len(row) < 6:
                     continue
                 open_price = _to_finite_float(row[1])
                 high_price = _to_finite_float(row[2])
                 low_price = _to_finite_float(row[3])
                 close_price = _to_finite_float(row[4])
+                volume = _to_finite_float(row[5])
                 if close_price is None:
                     continue
                 series.append(
@@ -278,6 +347,7 @@ def _fetch_binance_klines(
                         "high": high_price,
                         "low": low_price,
                         "close": close_price,
+                        "volume": volume if volume is not None else 0.0,
                     }
                 )
             if series:
@@ -292,47 +362,68 @@ def _fetch_binance_klines(
 
 
 def _build_fetch_metrics() -> Callable[[], tuple[str, str, float | None, float | None, list[dict[str, Any]]]]:
-    """Construit un fournisseur de métriques compatible avec LiveScanner.fetch_metrics."""
-    try:
-        import dashboard as _dash_mod
+    """Construit un fournisseur de métriques d'éclosion compatible avec LiveScanner.fetch_metrics."""
+    raw_symbols = os.environ.get("SONAR_SYMBOLS", "").strip()
+    if raw_symbols:
+        symbols = [s.strip().upper() for s in raw_symbols.split(",") if s.strip()]
+    else:
+        single = (os.environ.get("SONAR_SYMBOL", "BTCUSDT").strip() or "BTCUSDT").upper()
+        symbols = [single]
 
-        for attr in ("fetch_metrics", "get_scanner_metrics", "collect_metrics"):
-            fn = getattr(_dash_mod, attr, None)
-            if callable(fn):
-                return fn
-    except Exception:
-        logger.debug("Aucun fournisseur de métriques natif dans dashboard.py", exc_info=True)
-
-    symbol = (os.environ.get("SONAR_SYMBOL", "BTCUSDT").strip() or "BTCUSDT").upper()
     timeframe = os.environ.get("SONAR_TIMEFRAME", "15m").strip() or "15m"
     timeout_sec = _parse_float_env("SONAR_HTTP_TIMEOUT_SEC", default=8.0, min_val=2.0)
 
     def _market_fetch_metrics() -> tuple[str, str, float | None, float | None, list[dict[str, Any]]]:
-        try:
-            series = _fetch_binance_klines(
-                symbol=symbol,
-                timeframe=timeframe,
-                limit=60,
-                timeout_sec=timeout_sec,
-            )
-            closes = [
-                c
-                for item in series
-                if (c := _to_finite_float(item.get("close"))) is not None
-            ]
-            trend_norm, momentum_norm = _compute_metrics_from_closes(closes)
-            if trend_norm is None or momentum_norm is None:
-                _append_diag_log(f"fetch_metrics: série insuffisante ({len(closes)} points) pour {symbol}")
-                return (symbol, timeframe, None, None, series)
-            return (symbol, timeframe, trend_norm, momentum_norm, series)
-        except Exception as exc:
-            _append_diag_log(f"fetch_metrics fallback ({symbol} {timeframe}): {exc}")
+        best_candidate: tuple[float, str, float | None, float | None, list[dict[str, Any]], dict[str, Any]] | None = None
+        last_err: Exception | None = None
+
+        for symbol in symbols:
+            try:
+                series = _fetch_binance_klines(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    limit=80,
+                    timeout_sec=timeout_sec,
+                )
+                trend_norm, momentum_norm, telemetry = _compute_eclosion_metrics(series)
+                if trend_norm is None or momentum_norm is None:
+                    _append_diag_log(f"eclosion: série insuffisante pour {symbol} ({telemetry.get('phase')})")
+                    continue
+
+                intensity = abs(trend_norm) * 0.4 + abs(momentum_norm) * 0.6
+                if telemetry.get("phase") in {"ECLOSION_HAUSS", "ECLOSION_BAISS"}:
+                    intensity += 0.5
+                if telemetry.get("risk_flag") == "LOW_LIQUIDITY":
+                    intensity -= 0.5
+
+                candidate = (intensity, symbol, trend_norm, momentum_norm, series, telemetry)
+                if best_candidate is None or candidate[0] > best_candidate[0]:
+                    best_candidate = candidate
+            except Exception as exc:
+                last_err = exc
+                _append_diag_log(f"eclosion fallback ({symbol} {timeframe}): {exc}")
+
+        if best_candidate is not None:
+            _, chosen_symbol, trend_norm, momentum_norm, series, telemetry = best_candidate
             with STATE_LOCK:
-                marche_raw = ETAT.get("marche", []) if isinstance(ETAT, dict) else []
-                series_fallback = [dict(item) for item in marche_raw if isinstance(item, dict)][-120:]
-                trend_val = _to_finite_float(ETAT.get("trend_norm") if isinstance(ETAT, dict) else None)
-                mom_val = _to_finite_float(ETAT.get("momentum_norm") if isinstance(ETAT, dict) else None)
-            return (symbol, timeframe, trend_val, mom_val, series_fallback)
+                if isinstance(ETAT, dict):
+                    ETAT["eclosion"] = {"symbol": chosen_symbol, "timeframe": timeframe, **telemetry}
+            if telemetry.get("phase") in {"ECLOSION_HAUSS", "ECLOSION_BAISS"}:
+                _append_diag_log(
+                    f"ALERTE {telemetry['phase']} sur {chosen_symbol} "
+                    f"(vol_ratio={telemetry['vol_ratio']}x, range={telemetry['range_pct']}%)"
+                )
+            return (chosen_symbol, timeframe, trend_norm, momentum_norm, series)
+
+        fallback_symbol = symbols[0]
+        if last_err is not None:
+            _append_diag_log(f"eclosion: aucune source valide ({last_err})")
+        with STATE_LOCK:
+            marche_raw = ETAT.get("marche", []) if isinstance(ETAT, dict) else []
+            series_fallback = [dict(item) for item in marche_raw if isinstance(item, dict)][-120:]
+            trend_val = _to_finite_float(ETAT.get("trend_norm") if isinstance(ETAT, dict) else None)
+            mom_val = _to_finite_float(ETAT.get("momentum_norm") if isinstance(ETAT, dict) else None)
+        return (fallback_symbol, timeframe, trend_val, mom_val, series_fallback)
 
     return _market_fetch_metrics
 
