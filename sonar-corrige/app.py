@@ -40,11 +40,12 @@ def _parse_port(raw: str | None, default: int = 10000) -> int:
 
 def _ensure_dashboard_present() -> None:
     dashboard_path = resolve_dashboard_path()
-    if dashboard_path is None:
-        fallback = Path(__file__).resolve().parent / "dashboard.html"
-        logs = ETAT.get("logs")
-        if isinstance(logs, list):
-            logs.append(f"WARN: dashboard.html introuvable ({fallback})")
+    if dashboard_path is not None:
+        return
+    fallback = Path(__file__).resolve().parent / "dashboard.html"
+    logs = ETAT.get("logs")
+    if isinstance(logs, list):
+        logs.append(f"WARN: dashboard.html introuvable ({fallback})")
 
 
 if __name__ == "__main__":
