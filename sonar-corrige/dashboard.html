@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:,">
   <title>Nexus Sonar — Tableau de bord</title>
   <style>
     :root {
@@ -51,6 +52,25 @@
     .badge.hauss { border-color: #15803d; background: #052e16; color: #86efac; }
     .badge.baiss { border-color: #b91c1c; background: #450a0a; color: #fca5a5; }
     .badge.pre { border-color: #b45309; background: #451a03; color: #fcd34d; }
+    .major-banner {
+      display: none;
+      margin-bottom: 16px;
+      padding: 14px 18px;
+      border-radius: 14px;
+      border: 1px solid #dc2626;
+      background: #3b0a12;
+      color: #ffe4e6;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .major-banner.hauss {
+      border-color: #16a34a;
+      background: #062e1a;
+      color: #dcfce7;
+    }
+    .major-banner.visible { display: flex; }
     .grid-kpis {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -205,6 +225,14 @@
       <span id="global-badge" class="badge">NEUTRE</span>
     </header>
 
+    <div id="major-banner" class="major-banner" role="alert" aria-live="polite">
+      <div>
+        <strong id="major-title">ALERTE MAJEURE</strong>
+        <div id="major-detail" class="news-meta"></div>
+      </div>
+      <span id="major-score" class="badge">SCORE -</span>
+    </div>
+
     <section class="grid-kpis" aria-label="Indicateurs principaux">
       <div class="card">
         <div class="kpi-label">Statut scan</div>
@@ -277,6 +305,7 @@
   <script>
   (function () {
     const POLL_MS = 5000;
+    let lastMajorId = null;
 
     function setBadgeClass(el, phase) {
       el.className = "badge";
@@ -284,6 +313,56 @@
       if (p.indexOf("HAUSS") !== -1) el.classList.add("hauss");
       else if (p.indexOf("BAISS") !== -1) el.classList.add("baiss");
       else if (p.indexOf("PRE_ECLOSION") !== -1) el.classList.add("pre");
+    }
+
+    function playSubtleChime(isBull) {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = isBull ? 740 : 420;
+        gain.gain.setValueAtTime(0.03, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.25);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.26);
+      } catch (_) {}
+    }
+
+    function renderMajorBanner(data) {
+      const banner = document.getElementById("major-banner");
+      const titleEl = document.getElementById("major-title");
+      const detailEl = document.getElementById("major-detail");
+      const scoreEl = document.getElementById("major-score");
+      if (!banner || !titleEl || !detailEl || !scoreEl) return;
+
+      const active = data && typeof data.major_alert_active === "object" ? data.major_alert_active : null;
+      if (!active || !active.type) {
+        banner.className = "major-banner";
+        lastMajorId = null;
+        return;
+      }
+
+      const isBull = String(active.type).toUpperCase().indexOf("HAUSS") !== -1;
+      banner.className = "major-banner visible" + (isBull ? " hauss" : "");
+      titleEl.textContent = String(active.type) + " — " + String(active.symbol || "");
+      const deltaNum = Number(active.delta_pct);
+      const deltaStr = Number.isFinite(deltaNum) ? (deltaNum >= 0 ? "+" : "") + deltaNum.toFixed(2) + "%" : "-";
+      detailEl.textContent =
+        "Close " + (active.close ?? "-") +
+        " • Delta " + deltaStr +
+        " • Vol " + (active.vol_ratio ?? "-") + "x" +
+        " • Risque " + (active.risk_flag || "OK");
+      scoreEl.textContent = "SCORE " + (active.score_global ?? "-");
+
+      if (active.id && active.id !== lastMajorId) {
+        lastMajorId = active.id;
+        playSubtleChime(isBull);
+      }
     }
 
     function drawChart(series, fallbackClose, symbolLabel) {
@@ -304,7 +383,6 @@
       const padTop = 24;
       const padBottom = 26;
 
-      // Grille horizontale légère
       ctx.strokeStyle = "#13203a";
       ctx.lineWidth = 1;
       for (let i = 0; i <= 4; i++) {
@@ -346,7 +424,6 @@
       const plotW = w - padLeft - padRight;
       const plotH = h - padTop - padBottom;
 
-      // Zone dégradée sous la courbe
       const grad = ctx.createLinearGradient(0, padTop, 0, h - padBottom);
       grad.addColorStop(0, "rgba(24, 160, 251, 0.28)");
       grad.addColorStop(1, "rgba(24, 160, 251, 0.0)");
@@ -364,7 +441,6 @@
       ctx.fillStyle = grad;
       ctx.fill();
 
-      // Courbe principale
       ctx.strokeStyle = "#18a0fb";
       ctx.lineWidth = 3;
       ctx.beginPath();
@@ -376,7 +452,6 @@
       });
       ctx.stroke();
 
-      // Point final
       const lastX = padLeft + plotW;
       const lastY = padTop + plotH - ((lastV - lowBound) / normSpan) * plotH;
       ctx.fillStyle = "#7cc4ff";
@@ -384,7 +459,6 @@
       ctx.arc(lastX, lastY, 4.5, 0, Math.PI * 2);
       ctx.fill();
 
-      // Libellés min / max
       ctx.fillStyle = "#93a6c8";
       ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "left";
@@ -574,6 +648,7 @@
       const fallbackClose = primaryRow ? primaryRow.close : null;
       drawChart(Array.isArray(data.marche) ? data.marche : [], fallbackClose, sym + " " + tf);
 
+      renderMajorBanner(data);
       renderEclosions(data);
       renderNews(data);
     }
