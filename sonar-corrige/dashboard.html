@@ -12,9 +12,6 @@
       --text: #eef4ff;
       --muted: #93a6c8;
       --accent: #18a0fb;
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --bad: #ef4444;
     }
     * { box-sizing: border-box; }
     body {
@@ -323,6 +320,7 @@
     function renderEtat(data) {
       if (!data || typeof data !== "object") return;
       const snap = data.snapshot && typeof data.snapshot === "object" ? data.snapshot : {};
+      const leader = data.eclosion && typeof data.eclosion === "object" ? data.eclosion : null;
 
       const statusEl = document.getElementById("kpi-status");
       const scoreEl = document.getElementById("kpi-score");
@@ -332,24 +330,35 @@
       const logsBox = document.getElementById("logs-box");
 
       if (statusEl) statusEl.textContent = String(data.scan_status || snap.status || "Actif");
+
+      const score = snap.score_norm ?? data.score_norm ?? data.trend_norm;
       if (scoreEl) {
-        const score = snap.score_norm ?? data.score_norm;
-        scoreEl.textContent = score !== undefined && score !== null ? Number(score).toFixed(4) : "-";
+        const numScore = Number(score);
+        scoreEl.textContent = (score !== undefined && score !== null && Number.isFinite(numScore))
+          ? numScore.toFixed(4)
+          : "-";
       }
+
+      const age = snap.age_sec ?? data.age_sec;
       if (ageEl) {
-        const age = snap.age_sec ?? data.age_sec;
-        ageEl.textContent = age !== undefined && age !== null ? Math.round(Number(age)) + "s" : "-";
+        const numAge = Number(age);
+        ageEl.textContent = (age !== undefined && age !== null && Number.isFinite(numAge))
+          ? Math.round(numAge) + "s"
+          : "-";
       }
+
       if (assetEl) {
-        const sym = snap.symbol || (data.eclosion && data.eclosion.symbol) || "-";
-        const tf = snap.timeframe || (data.eclosion && data.eclosion.timeframe) || "15m";
+        const sym = snap.symbol || (leader && leader.symbol) || "-";
+        const tf = snap.timeframe || (leader && leader.timeframe) || "15m";
         assetEl.textContent = sym + " (" + tf + ")";
       }
+
+      const regime = String((leader && leader.phase) || snap.regime || data.regime || "NEUTRE");
       if (globalBadge) {
-        const regime = String(snap.regime || (data.eclosion && data.eclosion.phase) || "NEUTRE");
         globalBadge.textContent = regime;
         setBadgeClass(globalBadge, regime);
       }
+
       if (logsBox && Array.isArray(data.logs)) {
         logsBox.textContent = data.logs.length ? data.logs.slice(-25).join("\n") : "Aucun journal.";
       }
