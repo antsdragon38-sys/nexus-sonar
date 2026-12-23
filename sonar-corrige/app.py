@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +28,19 @@ SONAR_RANGE_MAX_PCT = float(os.getenv("SONAR_RANGE_MAX_PCT", "4.5"))
 SONAR_ECLOSION_PREVIEW = os.getenv("SONAR_ECLOSION_PREVIEW", "0").strip() in ("1", "true", "yes", "on")
 _SYMBOL_COOLDOWN_SEC = max(60.0, float(os.getenv("SONAR_SYMBOL_COOLDOWN_SEC", "900")))
 _ALERT_COOLDOWN_SEC = max(30.0, float(os.getenv("SONAR_ALERT_COOLDOWN_SEC", "120")))
+
+SONAR_NEWS_ENABLED = os.getenv("SONAR_NEWS_ENABLED", "1").strip() in ("1", "true", "yes", "on")
+SONAR_NEWS_CACHE_SEC = max(60.0, float(os.getenv("SONAR_NEWS_CACHE_SEC", "300")))
+DEFAULT_NEWS_FEEDS = [
+    "https://www.coindesk.com/arc/outboundfeeds/rss/",
+    "https://cointelegraph.com/rss",
+    "https://decrypt.co/feed",
+]
+NEWS_FEEDS = [
+    u.strip()
+    for u in os.getenv("SONAR_NEWS_FEEDS", ",".join(DEFAULT_NEWS_FEEDS)).split(",")
+    if u.strip()
+]
 
 DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 
@@ -44,11 +62,13 @@ _STATE_LOCK = threading.Lock()
 _SYMBOL_COOLDOWNS: dict[str, float] = {}
 _LAST_WARN_TS: dict[str, float] = {}
 _LAST_ALERT_STATE: dict[str, tuple[str, float]] = {}
+_NEWS_CACHE: dict[str, Any] = {"ts": 0.0, "items": [], "sentiment": 0.0, "sources_ok": 0}
 
 ETAT: dict[str, Any] = {
     "scan_status": "Initialisation",
     "regime": "NEUTRE",
     "score_norm": None,
+    "score_global": None,
     "age_sec": None,
     "last_scan_ts": None,
     "snapshot": {
@@ -57,13 +77,31 @@ ETAT: dict[str, Any] = {
         "timeframe": SONAR_TIMEFRAME,
         "regime": "NEUTRE",
         "score_norm": None,
+        "score_global": None,
         "age_sec": None,
         "last_scan_ts": None,
     },
     "eclosion": {},
     "eclosions": [],
+    "news_items": [],
+    "news_sentiment": 0.0,
+    "news_sources_ok": 0,
     "logs": [],
     "marche": [],
+}
+
+POSITIVE_WORDS = {
+    "approval", "approved", "etf", "adoption", "surge", "rally", "bullish", "inflow",
+    "inflows", "launch", "launches", "partnership", "upgrade", "record", "accumulate",
+    "buy", "buying", "gain", "gains", "cut", "rate cut", "stimulus", "institutional",
+}
+NEGATIVE_WORDS = {
+    "hack", "hacked", "exploit", "exploited", "lawsuit", "sec", "ban", "banned",
+    "crackdown", "outflow", "outflows", "dump", "crash", "bearish", "fraud", " insolvency",
+    "insolvency", "liquidation", "liquidations", "halt", "paused", "fine", "fined", "delay",
+}
+HIGH_RISK_WORDS = {
+    "hack", "hacked", "exploit", "exploited", "insolvency", "halt", "paused", "ban", "banned",
 }
 
 
@@ -104,6 +142,175 @@ def should_emit_alert(symbol: str, phase: str, now_ts: float | None = None) -> b
             _LAST_ALERT_STATE[sym] = (ph, now)
             return True
         return False
+
+
+def _parse_pub_date(raw: str) -> float:
+    if not raw:
+        return time.time()
+    raw = raw.strip()
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        pass
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return time.time()
+
+
+def _extract_symbols_from_text(text: str) -> list[str]:
+    low = text.lower()
+    found: list[str] = []
+    mapping = {
+        "BTCUSDT": ("bitcoin", "btc"),
+        "ETHUSDT": ("ethereum", "eth"),
+        "SOLUSDT": ("solana", "sol"),
+        "BNBUSDT": ("bnb", "binance coin"),
+        "XRPUSDT": ("xrp", "ripple"),
+    }
+    for sym, tokens in mapping.items():
+        if any(re.search(rf"\b{re.escape(tok)}\b", low) for tok in tokens):
+            found.append(sym)
+    return found or ["GLOBAL"]
+
+
+def _score_headline(title: str) -> tuple[float, str]:
+    low = title.lower()
+    pos = sum(1 for w in POSITIVE_WORDS if w in low)
+    neg = sum(1 for w in NEGATIVE_WORDS if w in low)
+    risk = "NEWS_CRITICAL" if any(re.search(rf"\b{re.escape(w)}\b", low) for w in HIGH_RISK_WORDS) else "OK"
+    if pos == 0 and neg == 0:
+        return 0.0, risk
+    raw = (pos - neg) / float(pos + neg)
+    return round(max(-1.0, min(1.0, raw)), 3), risk
+
+
+def _parse_feed_xml(xml_bytes: bytes, source_url: str) -> list[dict[str, Any]]:
+    source_name = source_url.split("/")[2] if "://" in source_url else source_url
+    root = ET.fromstring(xml_bytes)
+    entries: list[dict[str, Any]] = []
+
+    # RSS 2.0
+    for item in root.findall(".//item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        pub = (item.findtext("pubDate") or "").strip()
+        if not title:
+            continue
+        ts = _parse_pub_date(pub)
+        sentiment, risk = _score_headline(title)
+        uid = hashlib.sha1(f"{title}|{link}".encode("utf-8")).hexdigest()[:12]
+        entries.append(
+            {
+                "id": uid,
+                "source": source_name,
+                "title": title,
+                "url": link,
+                "published_ts": ts,
+                "published_utc": time.strftime("%H:%M UTC", time.gmtime(ts)),
+                "symbols": _extract_symbols_from_text(title),
+                "sentiment": sentiment,
+                "risk": risk,
+            }
+        )
+
+    # Atom fallback
+    if not entries:
+        atom_ns = {"a": "http://www.w3.org/2005/Atom"}
+        for entry in root.findall(".//a:entry", atom_ns):
+            title = (entry.findtext("a:title", default="", namespaces=atom_ns) or "").strip()
+            updated = (
+                entry.findtext("a:updated", default="", namespaces=atom_ns)
+                or entry.findtext("a:published", default="", namespaces=atom_ns)
+                or ""
+            ).strip()
+            link_el = entry.find("a:link", atom_ns)
+            link = (link_el.attrib.get("href", "") if link_el is not None else "").strip()
+            if not title:
+                continue
+            ts = _parse_pub_date(updated)
+            sentiment, risk = _score_headline(title)
+            uid = hashlib.sha1(f"{title}|{link}".encode("utf-8")).hexdigest()[:12]
+            entries.append(
+                {
+                    "id": uid,
+                    "source": source_name,
+                    "title": title,
+                    "url": link,
+                    "published_ts": ts,
+                    "published_utc": time.strftime("%H:%M UTC", time.gmtime(ts)),
+                    "symbols": _extract_symbols_from_text(title),
+                    "sentiment": sentiment,
+                    "risk": risk,
+                }
+            )
+    return entries
+
+
+def fetch_news_bundle(force: bool = False) -> tuple[list[dict[str, Any]], float, int]:
+    if not SONAR_NEWS_ENABLED:
+        return [], 0.0, 0
+
+    now = time.time()
+    with _STATE_LOCK:
+        if not force and (now - float(_NEWS_CACHE.get("ts", 0.0))) < SONAR_NEWS_CACHE_SEC:
+            return (
+                list(_NEWS_CACHE.get("items") or []),
+                float(_NEWS_CACHE.get("sentiment") or 0.0),
+                int(_NEWS_CACHE.get("sources_ok") or 0),
+            )
+
+    dedup: dict[str, dict[str, Any]] = {}
+    sources_ok = 0
+
+    for feed_url in NEWS_FEEDS:
+        req = urllib.request.Request(feed_url, headers={"User-Agent": "nexus-sonar-news/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                body = resp.read()
+            parsed = _parse_feed_xml(body, feed_url)
+            sources_ok += 1
+            for item in parsed:
+                key = re.sub(r"[^a-z0-9]+", "", item["title"].lower())[:80]
+                if key and key not in dedup:
+                    dedup[key] = item
+        except Exception as exc:
+            throttled_warning(
+                f"news_{hashlib.md5(feed_url.encode()).hexdigest()[:8]}",
+                f"Flux presse indisponible ({feed_url}): {exc}",
+                min_interval_sec=900.0,
+            )
+
+    items = sorted(dedup.values(), key=lambda x: float(x.get("published_ts", 0.0)), reverse=True)[:30]
+    if items:
+        weighted = []
+        for it in items[:15]:
+            age_h = max(0.1, (now - float(it.get("published_ts", now))) / 3600.0)
+            decay = 1.0 / (1.0 + age_h / 6.0)
+            weighted.append(float(it.get("sentiment", 0.0)) * decay)
+        denom = sum(1.0 / (1.0 + max(0.1, (now - float(it.get("published_ts", now))) / 3600.0) / 6.0) for it in items[:15])
+        sentiment = round(sum(weighted) / denom, 4) if denom else 0.0
+    else:
+        with _STATE_LOCK:
+            cached_items = list(_NEWS_CACHE.get("items") or [])
+            cached_sent = float(_NEWS_CACHE.get("sentiment") or 0.0)
+        if cached_items:
+            return cached_items, cached_sent, 0
+        sentiment = 0.0
+
+    with _STATE_LOCK:
+        _NEWS_CACHE["ts"] = now
+        _NEWS_CACHE["items"] = items
+        _NEWS_CACHE["sentiment"] = sentiment
+        _NEWS_CACHE["sources_ok"] = sources_ok
+
+    return items, sentiment, sources_ok
 
 
 def fetch_klines(symbol: str, interval: str = "15m", limit: int = 40) -> list[dict[str, float]]:
@@ -155,7 +362,12 @@ def fetch_klines(symbol: str, interval: str = "15m", limit: int = 40) -> list[di
     return candles
 
 
-def analyze_symbol(symbol: str, candles: list[dict[str, float]]) -> dict[str, Any]:
+def analyze_symbol(
+    symbol: str,
+    candles: list[dict[str, float]],
+    news_items: list[dict[str, Any]],
+    global_news_sentiment: float,
+) -> dict[str, Any]:
     closes = [c["close"] for c in candles]
     highs = [c["high"] for c in candles]
     lows = [c["low"] for c in candles]
@@ -177,13 +389,21 @@ def analyze_symbol(symbol: str, candles: list[dict[str, float]]) -> dict[str, An
     std_c = (sum((x - mean_c) ** 2 for x in base_slice) / len(base_slice)) ** 0.5
     score_norm = max(-1.0, min(1.0, (last_close - mean_c) / (std_c * 2.0))) if std_c > 1e-9 else 0.0
 
+    sym_news = [n for n in news_items if symbol in (n.get("symbols") or [])]
+    if sym_news:
+        sym_news_sent = sum(float(n.get("sentiment", 0.0)) for n in sym_news[:8]) / len(sym_news[:8])
+        has_critical_news = any(n.get("risk") == "NEWS_CRITICAL" for n in sym_news[:5])
+    else:
+        sym_news_sent = global_news_sentiment * 0.5
+        has_critical_news = False
+
     vol_ok = vol_ratio >= SONAR_VOL_RATIO_MIN
     range_ok = range_pct <= SONAR_RANGE_MAX_PCT
 
     phase = "NEUTRE"
-    risk_flag = "OK"
+    risk_flag = "NEWS_CRITICAL" if has_critical_news else "OK"
     if range_pct > SONAR_RANGE_MAX_PCT * 1.35:
-        risk_flag = "EXTENSION"
+        risk_flag = "EXTENSION" if risk_flag == "OK" else f"{risk_flag}+EXTENSION"
 
     if vol_ok and delta_pct >= 0.4 and (range_ok or SONAR_ECLOSION_PREVIEW):
         phase = "ECLOSION_HAUSS"
@@ -192,7 +412,9 @@ def analyze_symbol(symbol: str, candles: list[dict[str, float]]) -> dict[str, An
     elif vol_ratio >= SONAR_VOL_RATIO_MIN * 0.8 and range_ok:
         phase = "PRE_ECLOSION"
 
-    score_eclosion = round(min(100.0, max(0.0, (vol_ratio * 22.0) + abs(delta_pct) * 14.0)), 2)
+    score_marche = min(100.0, max(0.0, (vol_ratio * 22.0) + abs(delta_pct) * 14.0))
+    news_bonus = sym_news_sent * 15.0
+    score_global = round(min(100.0, max(0.0, score_marche * 0.8 + (50.0 + news_bonus) * 0.2)), 2)
 
     return {
         "symbol": symbol,
@@ -202,49 +424,59 @@ def analyze_symbol(symbol: str, candles: list[dict[str, float]]) -> dict[str, An
         "vol_ratio": round(vol_ratio, 2),
         "range_pct": round(range_pct, 2),
         "score_norm": round(score_norm, 4),
-        "score_eclosion": score_eclosion,
+        "news_sentiment": round(sym_news_sent, 3),
+        "score_eclosion": round(score_marche, 2),
+        "score_global": score_global,
         "phase": phase,
         "risk_flag": risk_flag,
     }
 
 
 def run_scan_cycle() -> None:
+    news_items, news_sentiment, sources_ok = fetch_news_bundle()
     results: list[dict[str, Any]] = []
+
     for sym in SONAR_SYMBOLS:
         candles = fetch_klines(sym, interval=SONAR_TIMEFRAME, limit=40)
         if len(candles) < 12:
             continue
-        item = analyze_symbol(sym, candles)
+        item = analyze_symbol(sym, candles, news_items, news_sentiment)
         results.append(item)
 
         if item["phase"].startswith("ECLOSION_") and should_emit_alert(sym, item["phase"]):
             append_log(
                 f"ALERTE {item['phase']} sur {sym} "
-                f"(vol_ratio={item['vol_ratio']}x, range={item['range_pct']}%)"
+                f"(vol_ratio={item['vol_ratio']}x, range={item['range_pct']}%, news={item['news_sentiment']})"
             )
 
-    results.sort(key=lambda r: float(r.get("score_eclosion", 0.0)), reverse=True)
+    results.sort(key=lambda r: float(r.get("score_global", r.get("score_eclosion", 0.0))), reverse=True)
     now_ts = time.time()
 
     with _STATE_LOCK:
         leader = results[0] if results else {}
         primary = next((r for r in results if r["symbol"] == SONAR_SYMBOLS[0]), leader)
         score_norm = primary.get("score_norm") if primary else None
+        score_global = primary.get("score_global") if primary else None
         regime = primary.get("phase", "NEUTRE") if primary else "NEUTRE"
 
         ETAT["scan_status"] = "Actif" if results else "Dégradé"
         ETAT["regime"] = regime
         ETAT["score_norm"] = score_norm
+        ETAT["score_global"] = score_global
         ETAT["last_scan_ts"] = now_ts
         ETAT["age_sec"] = 0
         ETAT["eclosion"] = dict(leader) if leader else {}
         ETAT["eclosions"] = results
+        ETAT["news_items"] = news_items
+        ETAT["news_sentiment"] = news_sentiment
+        ETAT["news_sources_ok"] = sources_ok
         ETAT["snapshot"] = {
             "status": ETAT["scan_status"],
             "symbol": primary.get("symbol", SONAR_SYMBOLS[0]) if primary else SONAR_SYMBOLS[0],
             "timeframe": SONAR_TIMEFRAME,
             "regime": regime,
             "score_norm": score_norm,
+            "score_global": score_global,
             "age_sec": 0,
             "last_scan_ts": now_ts,
         }
@@ -257,7 +489,8 @@ def run_scan_cycle() -> None:
         primary_item = next((r for r in results if r["symbol"] == SONAR_SYMBOLS[0]), results[0])
         append_log(
             f"{primary_item['symbol']} {primary_item['phase']} "
-            f"({primary_item['score_norm'] if primary_item['score_norm'] is not None else '-'})"
+            f"({primary_item['score_norm'] if primary_item['score_norm'] is not None else '-'}) "
+            f"[news={news_sentiment:+.2f}, srcs={sources_ok}]"
         )
 
 
@@ -272,6 +505,8 @@ def build_etat_payload(etat: dict[str, Any], now_ts: float | None = None) -> dic
             if isinstance(eclosions_raw, list)
             else []
         )
+        news_raw = safe_etat.get("news_items")
+        news_items = [dict(item) for item in news_raw[:20] if isinstance(item, dict)] if isinstance(news_raw, list) else []
         logs_raw = safe_etat.get("logs")
         logs = [str(line) for line in logs_raw[-60:]] if isinstance(logs_raw, list) else []
         marche_raw = safe_etat.get("marche")
@@ -293,8 +528,10 @@ def build_etat_payload(etat: dict[str, Any], now_ts: float | None = None) -> dic
         if snap.get("score_norm") is not None
         else safe_etat.get("score_norm", safe_etat.get("trend_norm"))
     )
+    score_global = snap.get("score_global") if snap.get("score_global") is not None else safe_etat.get("score_global")
     regime = snap.get("regime") or leader.get("phase") or safe_etat.get("regime") or "NEUTRE"
     snap["score_norm"] = score_norm
+    snap["score_global"] = score_global
     snap["age_sec"] = age_sec
     snap["regime"] = regime
 
@@ -302,10 +539,14 @@ def build_etat_payload(etat: dict[str, Any], now_ts: float | None = None) -> dic
         "scan_status": safe_etat.get("scan_status") or ("Actif" if eclosions or snap else "En attente"),
         "regime": regime,
         "score_norm": score_norm,
+        "score_global": score_global,
         "age_sec": age_sec,
         "snapshot": snap,
         "eclosion": leader,
         "eclosions": eclosions,
+        "news_items": news_items,
+        "news_sentiment": safe_etat.get("news_sentiment", 0.0),
+        "news_sources_ok": safe_etat.get("news_sources_ok", 0),
         "logs": logs,
         "marche": marche,
     }
@@ -354,7 +595,7 @@ def api_etat() -> Any:
 
 @app.get("/healthz")
 def healthz() -> Any:
-    return jsonify({"ok": True, "symbols": SONAR_SYMBOLS}), 200
+    return jsonify({"ok": True, "symbols": SONAR_SYMBOLS, "news_enabled": SONAR_NEWS_ENABLED}), 200
 
 
 ensure_background_scanner()
