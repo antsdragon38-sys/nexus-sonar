@@ -441,7 +441,7 @@
     function syncSymbolSelect(eclosions, activeSymbol) {
       const sel = document.getElementById("symbolSelect");
       const symbols = Array.from(new Set([
-        ...(Array.isArray(eclosions) ? eclosions.map((r) => r.symbol).filter(Boolean) : []),
+        ...(Array.isArray(eclosions) ? eclosions.map((r) => r && r.symbol).filter(Boolean) : []),
         activeSymbol,
       ].filter(Boolean))).sort();
 
@@ -489,7 +489,7 @@
 
       const age = data.age_sec ?? snap.age_sec;
       document.getElementById("kpiAge").textContent = age !== null && age !== undefined ? `${fmtNum(age, 1)}s` : "—";
-      document.getElementById("kpiUpdated").textContent = `maj: ${data.last_ok_at ? data.last_ok_at.slice(11, 19) + " UTC" : "—"}`;
+      document.getElementById("kpiUpdated").textContent = `maj: ${data.last_ok_at ? String(data.last_ok_at).slice(11, 19) + " UTC" : "—"}`;
 
       document.getElementById("kpiErr").textContent = String(errCount);
       document.getElementById("kpiErrMsg").textContent = data.last_error ? String(data.last_error).slice(0, 32) : "aucune";
@@ -535,6 +535,7 @@
 
       const q = state.search.trim().toUpperCase();
       let rows = eclosions.filter((r) => {
+        if (!r || typeof r !== "object") return false;
         if (state.filterPhase === "ECLOSION" && r.phase !== "ECLOSION") return false;
         if (state.filterPhase === "RADAR" && r.phase !== "RADAR") return false;
         if (q && !String(r.symbol || "").toUpperCase().includes(q)) return false;
@@ -603,7 +604,7 @@
       const h = canvas.height;
       ctx.clearRect(0, 0, w, h);
 
-      const closes = candles.map((c) => Number(c.close)).filter((n) => Number.isFinite(n));
+      const closes = candles.map((c) => Number(c && c.close)).filter((n) => Number.isFinite(n));
       if (closes.length < 2) {
         ctx.fillStyle = "#8fa0bc";
         ctx.font = "14px monospace";
@@ -642,7 +643,7 @@
       });
       ctx.stroke();
 
-      const ema21Series = candles.map((c) => Number(c.ema21));
+      const ema21Series = candles.map((c) => Number(c && c.ema21));
       if (ema21Series.filter(Number.isFinite).length === closes.length) {
         ctx.strokeStyle = "#f59e0b";
         ctx.lineWidth = 1.4;
@@ -686,15 +687,25 @@
         state.lastPayload = data;
 
         const activeSym = (data.snapshot && data.snapshot.symbol) || "";
-        syncSymbolSelect(data.eclosions, activeSym);
-        renderKpis(data);
-        renderRadar(data);
-        renderChartAndMeta(data);
-        renderLogs(data);
+        const tasks = [
+          ["syncSymbolSelect", () => syncSymbolSelect(data.eclosions, activeSym)],
+          ["renderKpis", () => renderKpis(data)],
+          ["renderRadar", () => renderRadar(data)],
+          ["renderChartAndMeta", () => renderChartAndMeta(data)],
+          ["renderLogs", () => renderLogs(data)],
+        ];
+        for (const [name, fn] of tasks) {
+          try {
+            fn();
+          } catch (renderErr) {
+            console.error(`[UI ${name}]`, renderErr);
+          }
+        }
       } catch (err) {
-        if (err.name === "AbortError") return;
+        if (err && err.name === "AbortError") return;
+        console.error("[fetchEtat]", err);
         const pill = document.getElementById("statusPill");
-        pill.textContent = "Erreur fetch";
+        pill.textContent = `Erreur: ${(err && err.message) || "fetch"}`;
         pill.className = "pill bad";
       }
     }
@@ -726,3 +737,34 @@
         if (state.lastPayload) renderRadar(state.lastPayload);
       });
     });
+
+    document.querySelectorAll("th[data-sort]").forEach((th) => {
+      th.addEventListener("click", () => {
+        const key = th.dataset.sort;
+        if (state.sortKey === key) state.sortDir *= -1;
+        else {
+          state.sortKey = key;
+          state.sortDir = key === "symbol" ? 1 : -1;
+        }
+        if (state.lastPayload) renderRadar(state.lastPayload);
+      });
+    });
+
+    document.getElementById("searchInput").addEventListener("input", (e) => {
+      state.search = e.target.value;
+      if (state.lastPayload) renderRadar(state.lastPayload);
+    });
+
+    document.getElementById("refreshBtn").addEventListener("click", fetchEtat);
+
+    document.getElementById("autoBtn").addEventListener("click", (e) => {
+      state.autoRefresh = !state.autoRefresh;
+      e.target.classList.toggle("active", state.autoRefresh);
+      resetAutoTimer();
+    });
+
+    fetchEtat();
+    resetAutoTimer();
+  </script>
+</body>
+</html>
