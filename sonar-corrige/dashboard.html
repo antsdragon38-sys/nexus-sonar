@@ -52,6 +52,7 @@
     .badge.hauss { border-color: #15803d; background: #052e16; color: #86efac; }
     .badge.baiss { border-color: #b91c1c; background: #450a0a; color: #fca5a5; }
     .badge.pre { border-color: #b45309; background: #451a03; color: #fcd34d; }
+    .badge.warn { border-color: #ca8a04; background: #422006; color: #fde047; }
     .major-banner {
       display: none;
       margin-bottom: 16px;
@@ -154,6 +155,9 @@
       margin: 6px 0 12px;
       color: var(--muted);
       font-size: 14px;
+    }
+    .radar-meta.error {
+      color: #fca5a5;
     }
     .table-wrap {
       overflow-x: auto;
@@ -305,7 +309,15 @@
   <script>
   (function () {
     const POLL_MS = 5000;
-    let lastMajorId = null;
+    const MAX_CHIME_IDS = 64;
+    const CHIME_CONFIRM_POLLS = 2;
+
+    const chimePlayedIds = new Set();
+    let pendingMajorId = null;
+    let pendingMajorCount = 0;
+    let nullGracePolls = 0;
+    let consecutiveErrors = 0;
+    let lastEtatData = null;
 
     function setBadgeClass(el, phase) {
       el.className = "badge";
@@ -313,6 +325,19 @@
       if (p.indexOf("HAUSS") !== -1) el.classList.add("hauss");
       else if (p.indexOf("BAISS") !== -1) el.classList.add("baiss");
       else if (p.indexOf("PRE_ECLOSION") !== -1) el.classList.add("pre");
+      else if (p.indexOf("DEGRADE") !== -1 || p.indexOf("ERREUR") !== -1) el.classList.add("warn");
+    }
+
+    function rememberChimeId(id) {
+      if (!id) return;
+      if (chimePlayedIds.has(id)) {
+        chimePlayedIds.delete(id);
+      }
+      chimePlayedIds.add(id);
+      while (chimePlayedIds.size > MAX_CHIME_IDS) {
+        const oldest = chimePlayedIds.values().next().value;
+        chimePlayedIds.delete(oldest);
+      }
     }
 
     function playSubtleChime(isBull) {
@@ -333,6 +358,23 @@
       } catch (_) {}
     }
 
+    function syncCanvasDpi(canvas) {
+      if (!canvas || !canvas.getContext) return { w: 1200, h: 280, dpr: 1 };
+      const rect = canvas.getBoundingClientRect();
+      const cssW = Math.max(300, Math.round(rect.width || 1200));
+      const cssH = Math.max(180, Math.round(rect.height || 280));
+      const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 3);
+      const targetW = Math.round(cssW * dpr);
+      const targetH = Math.round(cssH * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { w: cssW, h: cssH, dpr: dpr };
+    }
+
     function renderMajorBanner(data) {
       const banner = document.getElementById("major-banner");
       const titleEl = document.getElementById("major-title");
@@ -342,11 +384,16 @@
 
       const active = data && typeof data.major_alert_active === "object" ? data.major_alert_active : null;
       if (!active || !active.type) {
-        banner.className = "major-banner";
-        lastMajorId = null;
+        nullGracePolls += 1;
+        if (nullGracePolls >= 2) {
+          banner.className = "major-banner";
+          pendingMajorId = null;
+          pendingMajorCount = 0;
+        }
         return;
       }
 
+      nullGracePolls = 0;
       const isBull = String(active.type).toUpperCase().indexOf("HAUSS") !== -1;
       banner.className = "major-banner visible" + (isBull ? " hauss" : "");
       titleEl.textContent = String(active.type) + " — " + String(active.symbol || "");
@@ -359,9 +406,18 @@
         " • Risque " + (active.risk_flag || "OK");
       scoreEl.textContent = "SCORE " + (active.score_global ?? "-");
 
-      if (active.id && active.id !== lastMajorId) {
-        lastMajorId = active.id;
-        playSubtleChime(isBull);
+      const alertId = active.id ? String(active.id) : null;
+      if (alertId) {
+        if (alertId === pendingMajorId) {
+          pendingMajorCount += 1;
+        } else {
+          pendingMajorId = alertId;
+          pendingMajorCount = 1;
+        }
+        if (pendingMajorCount >= CHIME_CONFIRM_POLLS && !chimePlayedIds.has(alertId)) {
+          rememberChimeId(alertId);
+          playSubtleChime(isBull);
+        }
       }
     }
 
@@ -369,9 +425,10 @@
       const canvas = document.getElementById("price-chart");
       const metaEl = document.getElementById("chart-meta");
       if (!canvas || !canvas.getContext) return;
+      const dims = syncCanvasDpi(canvas);
       const ctx = canvas.getContext("2d");
-      const w = canvas.width;
-      const h = canvas.height;
+      const w = dims.w;
+      const h = dims.h;
       ctx.clearRect(0, 0, w, h);
 
       const closes = (Array.isArray(series) ? series : [])
@@ -462,6 +519,7 @@
       ctx.fillStyle = "#93a6c8";
       ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
       ctx.fillText("MAX " + maxV, padLeft + 4, padTop - 7);
       ctx.fillText("MIN " + minV, padLeft + 4, h - 8);
 
@@ -486,6 +544,7 @@
         const phase = String(leader.phase || "ACTIF");
         badge.textContent = phase;
         setBadgeClass(badge, phase);
+        meta.className = "radar-meta";
         meta.textContent =
           "Leader : " + String(leader.symbol) +
           " (" + String(leader.timeframe || "15m") + ")" +
@@ -495,6 +554,7 @@
       } else {
         badge.textContent = "NEUTRE";
         setBadgeClass(badge, "NEUTRE");
+        meta.className = "radar-meta";
         meta.textContent = "Aucune donnée d'éclosion reçue.";
       }
 
@@ -599,6 +659,8 @@
 
     function renderEtat(data) {
       if (!data || typeof data !== "object") return;
+      lastEtatData = data;
+
       const snap = data.snapshot && typeof data.snapshot === "object" ? data.snapshot : {};
       const leader = data.eclosion && typeof data.eclosion === "object" ? data.eclosion : null;
       const rows = Array.isArray(data.eclosions) ? data.eclosions : [];
@@ -610,7 +672,10 @@
       const globalBadge = document.getElementById("global-badge");
       const logsBox = document.getElementById("logs-box");
 
-      if (statusEl) statusEl.textContent = String(data.scan_status || snap.status || "Actif");
+      const baseStatus = String(data.scan_status || snap.status || "Actif");
+      if (statusEl) {
+        statusEl.textContent = consecutiveErrors > 0 ? baseStatus + " (repli)" : baseStatus;
+      }
 
       const score = snap.score_norm ?? data.score_norm ?? data.trend_norm;
       if (scoreEl) {
@@ -636,8 +701,8 @@
 
       const regime = String((leader && leader.phase) || snap.regime || data.regime || "NEUTRE");
       if (globalBadge) {
-        globalBadge.textContent = regime;
-        setBadgeClass(globalBadge, regime);
+        globalBadge.textContent = consecutiveErrors > 0 ? "DEGRADE" : regime;
+        setBadgeClass(globalBadge, consecutiveErrors > 0 ? "DEGRADE" : regime);
       }
 
       if (logsBox && Array.isArray(data.logs)) {
@@ -653,17 +718,61 @@
       renderNews(data);
     }
 
-    async function pollEtat() {
-      try {
-        const res = await fetch("/api/etat", { cache: "no-store" });
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        const data = await res.json();
-        renderEtat(data);
-      } catch (err) {
-        const meta = document.getElementById("eclosion-leader-meta");
-        if (meta) meta.textContent = "Erreur de lecture /api/etat : " + (err && err.message ? err.message : "réseau");
+    function renderNetworkError(message) {
+      consecutiveErrors += 1;
+      const statusEl = document.getElementById("kpi-status");
+      const globalBadge = document.getElementById("global-badge");
+      const meta = document.getElementById("eclosion-leader-meta");
+
+      if (statusEl) {
+        const prev = lastEtatData && (lastEtatData.scan_status || (lastEtatData.snapshot && lastEtatData.snapshot.status));
+        statusEl.textContent = prev ? String(prev) + " (réseau KO)" : "Dégradé";
+      }
+      if (globalBadge) {
+        globalBadge.textContent = "ERREUR";
+        setBadgeClass(globalBadge, "ERREUR");
+      }
+      if (meta) {
+        meta.className = "radar-meta error";
+        meta.textContent =
+          "Erreur de lecture /api/etat (" + consecutiveErrors + "x) : " +
+          message +
+          " — conservation du dernier état connu.";
       }
     }
+
+    async function pollEtat() {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(function () { controller.abort(); }, 4500) : null;
+      try {
+        const res = await fetch("/api/etat", {
+          cache: "no-store",
+          signal: controller ? controller.signal : undefined,
+        });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        consecutiveErrors = 0;
+        renderEtat(data);
+      } catch (err) {
+        const msg = err && err.name === "AbortError"
+          ? "timeout"
+          : (err && err.message ? err.message : "réseau");
+        renderNetworkError(msg);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    window.addEventListener("resize", function () {
+      if (!lastEtatData) return;
+      const snap = lastEtatData.snapshot && typeof lastEtatData.snapshot === "object" ? lastEtatData.snapshot : {};
+      const leader = lastEtatData.eclosion && typeof lastEtatData.eclosion === "object" ? lastEtatData.eclosion : null;
+      const rows = Array.isArray(lastEtatData.eclosions) ? lastEtatData.eclosions : [];
+      const sym = snap.symbol || (leader && leader.symbol) || "-";
+      const tf = snap.timeframe || (leader && leader.timeframe) || "15m";
+      const primaryRow = rows.find(function (r) { return r && r.symbol === sym; }) || leader || rows[0] || null;
+      drawChart(Array.isArray(lastEtatData.marche) ? lastEtatData.marche : [], primaryRow ? primaryRow.close : null, sym + " " + tf);
+    });
 
     pollEtat();
     setInterval(pollEtat, POLL_MS);
