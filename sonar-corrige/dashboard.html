@@ -85,69 +85,110 @@
 
   <section class="grid">
     <div class="card"><div class="label">Statut scan</div><div id="scan-status" class="value">Initialisation...</div></div>
-    <div class="card"><div class="label">Score normalise</div><div id="score" class="value">0.0000</div></div>
-    <div class="card"><div class="label">Fraicheur (age_sec)</div><div id="age-sec" class="value">-</div></div>
+    <div class="card"><div class="label">Score normalisé</div><div id="score" class="value">0.0000</div></div>
+    <div class="card"><div class="label">Fraîcheur (age_sec)</div><div id="age-sec" class="value">-</div></div>
     <div class="card"><div class="label">Actif / Horizon</div><div id="pair" class="value">-</div></div>
   </section>
 
-  <svg id="chart" viewBox="0 0 800 240" preserveAspectRatio="none" aria-label="Courbe de marche">
+  <svg id="chart" viewBox="0 0 800 240" preserveAspectRatio="none" aria-label="Courbe de marché">
     <polyline id="chart-line" fill="none" stroke="#38bdf8" stroke-width="2.5" points="" />
   </svg>
 
-  <h3>Journaux recents</h3>
-  <pre id="logs">En attente de telemetrie...</pre>
+  <h3>Journaux récents</h3>
+  <pre id="logs">En attente de télémétrie...</pre>
 
   <script>
+    const ALLOWED_REGIMES = new Set(["HAUSSIER", "BAISSIER", "NEUTRE", "STALE", "INVALID"]);
+    const FETCH_TIMEOUT_MS = 8000;
+    let inFlight = false;
+
+    function normalizeRegime(raw) {
+      const candidate = typeof raw === "string" ? raw.trim().toUpperCase() : "";
+      return ALLOWED_REGIMES.has(candidate) ? candidate : "STALE";
+    }
+
+    function setBadge(regime) {
+      const badge = document.getElementById("regime-badge");
+      const safeRegime = normalizeRegime(regime);
+      badge.textContent = safeRegime;
+      badge.className = `badge ${safeRegime}`;
+    }
+
     function renderChart(points) {
       const line = document.getElementById("chart-line");
       if (!Array.isArray(points) || points.length < 2) {
         line.setAttribute("points", "");
         return;
       }
-      const values = points.map((p) => Number(p.close ?? p.price ?? p.value ?? 0));
+
+      const values = points
+        .map((p) => (p && typeof p === "object" ? Number(p.close ?? p.price ?? p.value) : Number(p)))
+        .filter((v) => Number.isFinite(v));
+
+      if (values.length < 2) {
+        line.setAttribute("points", "");
+        return;
+      }
+
       const min = Math.min(...values);
       const max = Math.max(...values);
-      const span = max - min || 1;
+      const span = max - min;
       const coords = values.map((v, i) => {
         const x = (i / (values.length - 1)) * 780 + 10;
-        const y = 220 - ((v - min) / span) * 200;
+        const norm = span > 0 ? (v - min) / span : 0.5;
+        const y = 220 - norm * 200;
         return `${x.toFixed(1)},${y.toFixed(1)}`;
       });
       line.setAttribute("points", coords.join(" "));
     }
 
     async function refreshState() {
+      if (inFlight) return;
+      inFlight = true;
+
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+
       try {
-        const res = await fetch("/api/etat", { cache: "no-store" });
-        if (!res.ok) return;
+        const res = await fetch("/api/etat", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          setBadge("STALE");
+          return;
+        }
+
         const data = await res.json();
-        const snap = data.snapshot || {};
-        const regime = snap.regime || "STALE";
+        const snap = data && typeof data.snapshot === "object" && data.snapshot !== null ? data.snapshot : {};
+        const regime = normalizeRegime(snap.regime);
 
-        const badge = document.getElementById("regime-badge");
-        badge.textContent = regime;
-        badge.className = `badge ${regime}`;
+        setBadge(regime);
 
-        document.getElementById("scan-status").textContent = data.scan_status || "Inconnu";
+        document.getElementById("scan-status").textContent =
+          typeof data.scan_status === "string" && data.scan_status.trim() ? data.scan_status : "Inconnu";
         document.getElementById("score").textContent =
-          typeof snap.score === "number" ? snap.score.toFixed(4) : "0.0000";
+          typeof snap.score === "number" && Number.isFinite(snap.score) ? snap.score.toFixed(4) : "0.0000";
         document.getElementById("age-sec").textContent =
-          typeof snap.age_sec === "number" && snap.age_sec >= 0 ? `${snap.age_sec}s` : "STALE";
+          typeof snap.age_sec === "number" && Number.isFinite(snap.age_sec) && snap.age_sec >= 0
+            ? `${Math.round(snap.age_sec)}s`
+            : "STALE";
         document.getElementById("pair").textContent =
-          snap.symbol && snap.timeframe ? `${snap.symbol} (${snap.timeframe})` : "-";
+          snap.symbol && snap.timeframe ? `${String(snap.symbol)} (${String(snap.timeframe)})` : "-";
         document.getElementById("logs").textContent =
-          Array.isArray(data.logs) && data.logs.length ? data.logs.join("\n") : "Aucun log";
+          Array.isArray(data.logs) && data.logs.length ? data.logs.map(String).join("\n") : "Aucun log";
 
-        renderChart(data.marche || []);
+        renderChart(Array.isArray(data.marche) ? data.marche : []);
       } catch (_err) {
-        const badge = document.getElementById("regime-badge");
-        badge.textContent = "STALE";
-        badge.className = "badge STALE";
+        setBadge("STALE");
+      } finally {
+        window.clearTimeout(timeoutId);
+        inFlight = false;
       }
     }
 
     refreshState();
-    setInterval(refreshState, 5000);
+    window.setInterval(refreshState, 5000);
   </script>
 </body>
 </html>
