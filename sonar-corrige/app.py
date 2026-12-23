@@ -29,6 +29,14 @@ SONAR_ECLOSION_PREVIEW = os.getenv("SONAR_ECLOSION_PREVIEW", "0").strip() in ("1
 _SYMBOL_COOLDOWN_SEC = max(60.0, float(os.getenv("SONAR_SYMBOL_COOLDOWN_SEC", "900")))
 _ALERT_COOLDOWN_SEC = max(30.0, float(os.getenv("SONAR_ALERT_COOLDOWN_SEC", "120")))
 
+# Seuils d'avertissement majeur (haute conviction, anti-FOMO)
+MAJOR_VOL_RATIO_MIN = float(os.getenv("SONAR_MAJOR_VOL_RATIO_MIN", "2.5"))
+MAJOR_DELTA_MIN_PCT = float(os.getenv("SONAR_MAJOR_DELTA_MIN_PCT", "1.2"))
+MAJOR_RANGE_MAX_PCT = float(os.getenv("SONAR_MAJOR_RANGE_MAX_PCT", "5.5"))
+MAJOR_SCORE_MIN = float(os.getenv("SONAR_MAJOR_SCORE_MIN", "75.0"))
+MAJOR_NEWS_SENT_MIN = float(os.getenv("SONAR_MAJOR_NEWS_SENT_MIN", "-0.15"))
+MAJOR_COOLDOWN_SEC = max(300.0, float(os.getenv("SONAR_MAJOR_COOLDOWN_SEC", "1800")))
+
 SONAR_NEWS_ENABLED = os.getenv("SONAR_NEWS_ENABLED", "1").strip() in ("1", "true", "yes", "on")
 SONAR_NEWS_CACHE_SEC = max(60.0, float(os.getenv("SONAR_NEWS_CACHE_SEC", "300")))
 SONAR_NEWS_429_COOLDOWN_SEC = max(300.0, float(os.getenv("SONAR_NEWS_429_COOLDOWN_SEC", "3600")))
@@ -51,7 +59,7 @@ NEWS_FEEDS = [
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
-    "nexus-sonar-rss/1.1 (+https://mon-sonar-1.onrender.com)",
+    "nexus-sonar-rss/1.2 (+https://mon-sonar-1.onrender.com)",
 ]
 
 DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
@@ -75,6 +83,7 @@ _SYMBOL_COOLDOWNS: dict[str, float] = {}
 _FEED_COOLDOWNS: dict[str, float] = {}
 _LAST_WARN_TS: dict[str, float] = {}
 _LAST_ALERT_STATE: dict[str, tuple[str, float]] = {}
+_LAST_MAJOR_ALERT: dict[str, tuple[str, float]] = {}
 _NEWS_CACHE: dict[str, Any] = {"ts": 0.0, "items": [], "sentiment": 0.0, "sources_ok": 0}
 _STARTUP_LOGGED = False
 
@@ -97,6 +106,8 @@ ETAT: dict[str, Any] = {
     },
     "eclosion": {},
     "eclosions": [],
+    "major_alerts": [],
+    "major_alert_active": None,
     "news_items": [],
     "news_sentiment": 0.0,
     "news_sources_ok": 0,
@@ -161,6 +172,21 @@ def should_emit_alert(symbol: str, phase: str, now_ts: float | None = None) -> b
         return False
 
 
+def should_emit_major_alert(symbol: str, major_type: str, now_ts: float | None = None) -> bool:
+    now = time.time() if now_ts is None else now_ts
+    sym = (symbol or "").upper().strip()
+    mtype = (major_type or "").upper().strip()
+    if not sym or not mtype:
+        return False
+    key = f"{sym}:{mtype}"
+    with _STATE_LOCK:
+        prev = _LAST_MAJOR_ALERT.get(key)
+        if prev is None or (now - prev[1]) >= MAJOR_COOLDOWN_SEC:
+            _LAST_MAJOR_ALERT[key] = (mtype, now)
+            return True
+        return False
+
+
 def _parse_pub_date(raw: str) -> float:
     if not raw:
         return time.time()
@@ -212,6 +238,10 @@ def _score_headline(title: str) -> tuple[float, str]:
 
 def _parse_feed_xml(xml_bytes: bytes, source_url: str) -> list[dict[str, Any]]:
     source_name = source_url.split("/")[2] if "://" in source_url else source_url
+    text_probe = xml_bytes.lstrip()[:256].decode("utf-8", errors="ignore").lower()
+    if text_probe.startswith("<!doctype html") or "<html" in text_probe:
+        raise ValueError("Réponse HTML reçue au lieu d'un flux RSS/Atom")
+
     root = ET.fromstring(xml_bytes)
     entries: list[dict[str, Any]] = []
 
@@ -364,7 +394,7 @@ def fetch_klines(symbol: str, interval: str = "15m", limit: int = 40) -> list[di
             return []
 
     url = f"{BINANCE_URL}/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
-    req = urllib.request.Request(url, headers={"User-Agent": "nexus-sonar/1.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "nexus-sonar/1.2"})
     try:
         with urllib.request.urlopen(req, timeout=8) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
@@ -420,7 +450,15 @@ def analyze_symbol(
 
     last_close = closes[-1]
     prev_close = closes[-2] if len(closes) >= 2 else last_close
+    prev2_close = closes[-3] if len(closes) >= 3 else prev_close
+
     delta_pct = ((last_close - prev_close) / prev_close * 100.0) if prev_close else 0.0
+    prev_delta_pct = ((prev_close - prev2_close) / prev2_close * 100.0) if prev2_close else 0.0
+
+    prior_highs = highs[-21:-1] if len(highs) >= 21 else highs[:-1]
+    prior_lows = lows[-21:-1] if len(lows) >= 21 else lows[:-1]
+    breakout_high = max(prior_highs) if prior_highs else max(highs)
+    breakout_low = min(prior_lows) if prior_lows else min(lows)
 
     window_high = max(highs[-20:])
     window_low = min(lows[-20:])
@@ -471,7 +509,27 @@ def analyze_symbol(
     elif vol_ratio >= SONAR_VOL_RATIO_MIN * 0.8 and range_ok:
         phase = "PRE_ECLOSION"
 
+    # Qualification Avertissement Majeur (anti-FOMO, multi-critères)
+    two_candle_up = delta_pct >= MAJOR_DELTA_MIN_PCT and prev_delta_pct > 0.0
+    two_candle_down = delta_pct <= -MAJOR_DELTA_MIN_PCT and prev_delta_pct < 0.0
+    breakout_up = last_close > breakout_high
+    breakout_down = last_close < breakout_low
+    range_major_ok = range_pct <= MAJOR_RANGE_MAX_PCT
+    vol_major_ok = vol_ratio >= MAJOR_VOL_RATIO_MIN
+
+    major_type = "NONE"
+    major_reasons: list[str] = []
+    if not has_critical_news and range_major_ok and vol_major_ok:
+        if two_candle_up and breakout_up and sym_news_sent >= MAJOR_NEWS_SENT_MIN:
+            major_type = "ALERTE_MAJEURE_HAUSS"
+            major_reasons = [f"vol={vol_ratio:.2f}x", f"delta={delta_pct:+.2f}%", "breakout_20_high", "news_ok"]
+        elif two_candle_down and breakout_down:
+            major_type = "ALERTE_MAJEURE_BAISS"
+            major_reasons = [f"vol={vol_ratio:.2f}x", f"delta={delta_pct:+.2f}%", "breakout_20_low"]
+
     score_marche = min(100.0, max(0.0, (vol_ratio * 22.0) + abs(delta_pct) * 14.0))
+    if major_type != "NONE":
+        score_marche = max(score_marche, 80.0)
     news_bonus = sym_news_sent * 15.0
     score_global = min(100.0, max(0.0, score_marche * 0.8 + (50.0 + news_bonus) * 0.2))
     if has_critical_news:
@@ -479,6 +537,10 @@ def analyze_symbol(
     if vol_ratio < SONAR_CALM_VOL_THRESHOLD:
         score_global = min(score_global, SONAR_CALM_SCORE_CAP)
     score_global = round(score_global, 2)
+
+    if major_type != "NONE" and score_global < MAJOR_SCORE_MIN:
+        major_type = "NONE"
+        major_reasons = []
 
     return {
         "symbol": symbol,
@@ -493,17 +555,25 @@ def analyze_symbol(
         "score_global": score_global,
         "phase": phase,
         "risk_flag": risk_flag,
+        "major_alert": major_type,
+        "major_reasons": major_reasons,
     }
 
 
 def run_scan_cycle() -> None:
     global _STARTUP_LOGGED
-    if not _STARTUP_LOGGED:
-        _STARTUP_LOGGED = True
+    with _STATE_LOCK:
+        if not _STARTUP_LOGGED:
+            _STARTUP_LOGGED = True
+            should_log_src = True
+        else:
+            should_log_src = False
+    if should_log_src:
         append_log(f"SRC BINANCE_URL={BINANCE_URL} symbols={','.join(SONAR_SYMBOLS)}")
 
     news_items, news_sentiment, sources_ok = fetch_news_bundle()
     results: list[dict[str, Any]] = []
+    major_alerts: list[dict[str, Any]] = []
     now_ts = time.time()
 
     for sym in SONAR_SYMBOLS:
@@ -519,7 +589,33 @@ def run_scan_cycle() -> None:
                 f"(vol_ratio={item['vol_ratio']}x, range={item['range_pct']}%, news={item['news_sentiment']})"
             )
 
+        mtype = item.get("major_alert", "NONE")
+        if mtype != "NONE":
+            alert_id = hashlib.sha1(f"{sym}:{mtype}:{int(now_ts // MAJOR_COOLDOWN_SEC)}".encode()).hexdigest()[:10]
+            alert_obj = {
+                "id": alert_id,
+                "symbol": sym,
+                "timeframe": SONAR_TIMEFRAME,
+                "type": mtype,
+                "close": item["close"],
+                "delta_pct": item["delta_pct"],
+                "vol_ratio": item["vol_ratio"],
+                "range_pct": item["range_pct"],
+                "score_global": item["score_global"],
+                "risk_flag": item["risk_flag"],
+                "reasons": item["major_reasons"],
+                "ts": int(now_ts),
+                "utc": time.strftime("%H:%M:%S UTC", time.gmtime(now_ts)),
+            }
+            major_alerts.append(alert_obj)
+            if should_emit_major_alert(sym, mtype, now_ts=now_ts):
+                append_log(
+                    f"MAJEUR {mtype} sur {sym} close={item['close']} "
+                    f"vol={item['vol_ratio']}x delta={item['delta_pct']:+.2f}% score={item['score_global']}"
+                )
+
     results.sort(key=lambda r: float(r.get("score_global", r.get("score_eclosion", 0.0))), reverse=True)
+    major_alerts.sort(key=lambda a: float(a.get("score_global", 0.0)), reverse=True)
 
     with _STATE_LOCK:
         leader = results[0] if results else {}
@@ -536,6 +632,8 @@ def run_scan_cycle() -> None:
         ETAT["age_sec"] = 0
         ETAT["eclosion"] = dict(leader) if leader else {}
         ETAT["eclosions"] = results
+        ETAT["major_alerts"] = major_alerts
+        ETAT["major_alert_active"] = major_alerts[0] if major_alerts else None
         ETAT["news_items"] = news_items
         ETAT["news_sentiment"] = news_sentiment
         ETAT["news_sources_ok"] = sources_ok
@@ -580,6 +678,9 @@ def build_etat_payload(etat: dict[str, Any], now_ts: float | None = None) -> dic
             if isinstance(eclosions_raw, list)
             else []
         )
+        major_raw = safe_etat.get("major_alerts")
+        major_alerts = [dict(item) for item in major_raw if isinstance(item, dict)] if isinstance(major_raw, list) else []
+        major_active = dict(safe_etat["major_alert_active"]) if isinstance(safe_etat.get("major_alert_active"), dict) else None
         news_raw = safe_etat.get("news_items")
         news_items = [dict(item) for item in news_raw[:20] if isinstance(item, dict)] if isinstance(news_raw, list) else []
         logs_raw = safe_etat.get("logs")
@@ -619,6 +720,8 @@ def build_etat_payload(etat: dict[str, Any], now_ts: float | None = None) -> dic
         "snapshot": snap,
         "eclosion": leader,
         "eclosions": eclosions,
+        "major_alerts": major_alerts,
+        "major_alert_active": major_active,
         "news_items": news_items,
         "news_sentiment": safe_etat.get("news_sentiment", 0.0),
         "news_sources_ok": safe_etat.get("news_sources_ok", 0),
@@ -670,7 +773,16 @@ def api_etat() -> Any:
 
 @app.get("/healthz")
 def healthz() -> Any:
-    return jsonify({"ok": True, "symbols": SONAR_SYMBOLS, "news_enabled": SONAR_NEWS_ENABLED}), 200
+    with _STATE_LOCK:
+        cooldowns_active = sum(1 for _, until in _FEED_COOLDOWNS.items() if time.time() < until)
+    return jsonify(
+        {
+            "ok": True,
+            "symbols": SONAR_SYMBOLS,
+            "news_enabled": SONAR_NEWS_ENABLED,
+            "feeds_in_cooldown": cooldowns_active,
+        }
+    ), 200
 
 
 ensure_background_scanner()
