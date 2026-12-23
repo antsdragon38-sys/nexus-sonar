@@ -20,39 +20,51 @@ from flask import Flask, Response, jsonify, send_from_directory
 BASE_DIR = Path(__file__).resolve().parent
 DASHBOARD_FILE = BASE_DIR / "dashboard.html"
 
+
+def _env_float(name: str, default: float, min_val: float | None = None) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        val = default
+    else:
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            val = default
+    if min_val is not None:
+        val = max(min_val, val)
+    return val
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 BINANCE_URL = os.getenv("BINANCE_URL", "https://data-api.binance.vision").rstrip("/")
-SONAR_AUTO_SCAN = os.getenv("SONAR_AUTO_SCAN", "1").strip().lower() in ("1", "true", "yes", "on")
-SONAR_INTERVAL_SEC = max(10.0, float(os.getenv("SONAR_INTERVAL_SEC", "35")))
-SONAR_TIMEFRAME = os.getenv("SONAR_TIMEFRAME", "15m").strip()
-SONAR_VOL_RATIO_MIN = float(os.getenv("SONAR_VOL_RATIO_MIN", "1.8"))
-SONAR_RANGE_MAX_PCT = float(os.getenv("SONAR_RANGE_MAX_PCT", "4.5"))
-SONAR_ECLOSION_PREVIEW = os.getenv("SONAR_ECLOSION_PREVIEW", "0").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
-_SYMBOL_COOLDOWN_SEC = max(60.0, float(os.getenv("SONAR_SYMBOL_COOLDOWN_SEC", "900")))
-_ALERT_COOLDOWN_SEC = max(30.0, float(os.getenv("SONAR_ALERT_COOLDOWN_SEC", "120")))
+SONAR_AUTO_SCAN = _env_bool("SONAR_AUTO_SCAN", True)
+SONAR_INTERVAL_SEC = _env_float("SONAR_INTERVAL_SEC", 35.0, min_val=10.0)
+SONAR_TIMEFRAME = (os.getenv("SONAR_TIMEFRAME", "15m") or "15m").strip()
+SONAR_VOL_RATIO_MIN = _env_float("SONAR_VOL_RATIO_MIN", 1.8, min_val=0.0)
+SONAR_RANGE_MAX_PCT = _env_float("SONAR_RANGE_MAX_PCT", 4.5, min_val=0.0)
+SONAR_ECLOSION_PREVIEW = _env_bool("SONAR_ECLOSION_PREVIEW", False)
+_SYMBOL_COOLDOWN_SEC = _env_float("SONAR_SYMBOL_COOLDOWN_SEC", 900.0, min_val=60.0)
+_ALERT_COOLDOWN_SEC = _env_float("SONAR_ALERT_COOLDOWN_SEC", 120.0, min_val=30.0)
 
 # Seuils d'avertissement majeur (haute conviction, anti-FOMO)
-MAJOR_VOL_RATIO_MIN = float(os.getenv("SONAR_MAJOR_VOL_RATIO_MIN", "2.5"))
-MAJOR_DELTA_MIN_PCT = float(os.getenv("SONAR_MAJOR_DELTA_MIN_PCT", "1.2"))
-MAJOR_RANGE_MAX_PCT = float(os.getenv("SONAR_MAJOR_RANGE_MAX_PCT", "5.5"))
-MAJOR_SCORE_MIN = float(os.getenv("SONAR_MAJOR_SCORE_MIN", "75.0"))
-MAJOR_NEWS_SENT_MIN = float(os.getenv("SONAR_MAJOR_NEWS_SENT_MIN", "-0.15"))
-MAJOR_COOLDOWN_SEC = max(300.0, float(os.getenv("SONAR_MAJOR_COOLDOWN_SEC", "1800")))
+MAJOR_VOL_RATIO_MIN = _env_float("SONAR_MAJOR_VOL_RATIO_MIN", 2.5, min_val=0.0)
+MAJOR_DELTA_MIN_PCT = _env_float("SONAR_MAJOR_DELTA_MIN_PCT", 1.2, min_val=0.0)
+MAJOR_RANGE_MAX_PCT = _env_float("SONAR_MAJOR_RANGE_MAX_PCT", 5.5, min_val=0.0)
+MAJOR_SCORE_MIN = _env_float("SONAR_MAJOR_SCORE_MIN", 75.0, min_val=0.0)
+MAJOR_NEWS_SENT_MIN = _env_float("SONAR_MAJOR_NEWS_SENT_MIN", -0.15)
+MAJOR_COOLDOWN_SEC = _env_float("SONAR_MAJOR_COOLDOWN_SEC", 1800.0, min_val=300.0)
 
-SONAR_NEWS_ENABLED = os.getenv("SONAR_NEWS_ENABLED", "1").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
-SONAR_NEWS_CACHE_SEC = max(60.0, float(os.getenv("SONAR_NEWS_CACHE_SEC", "300")))
-SONAR_NEWS_429_COOLDOWN_SEC = max(300.0, float(os.getenv("SONAR_NEWS_429_COOLDOWN_SEC", "3600")))
-SONAR_CALM_VOL_THRESHOLD = float(os.getenv("SONAR_CALM_VOL_THRESHOLD", "0.6"))
-SONAR_CALM_SCORE_CAP = float(os.getenv("SONAR_CALM_SCORE_CAP", "35.0"))
+SONAR_NEWS_ENABLED = _env_bool("SONAR_NEWS_ENABLED", True)
+SONAR_NEWS_CACHE_SEC = _env_float("SONAR_NEWS_CACHE_SEC", 300.0, min_val=60.0)
+SONAR_NEWS_429_COOLDOWN_SEC = _env_float("SONAR_NEWS_429_COOLDOWN_SEC", 3600.0, min_val=300.0)
+SONAR_CALM_VOL_THRESHOLD = _env_float("SONAR_CALM_VOL_THRESHOLD", 0.6, min_val=0.0)
+SONAR_CALM_SCORE_CAP = _env_float("SONAR_CALM_SCORE_CAP", 35.0, min_val=0.0)
 
 DEFAULT_NEWS_FEEDS = [
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
@@ -317,7 +329,10 @@ def _parse_feed_xml(xml_bytes: bytes, source_url: str) -> list[dict[str, Any]]:
     return entries
 
 
-def _fetch_single_feed(idx: int, feed_url: str, now: float) -> tuple[str, list[dict[str, Any]] | None, int | None, str | None]:
+def _fetch_single_feed(
+    idx: int,
+    feed_url: str,
+) -> tuple[str, list[dict[str, Any]] | None, int | None, str | None]:
     ua = USER_AGENTS[idx % len(USER_AGENTS)]
     req = urllib.request.Request(
         feed_url,
@@ -362,7 +377,7 @@ def fetch_news_bundle(force: bool = False) -> tuple[list[dict[str, Any]], float,
     if eligible:
         max_workers = min(4, len(eligible))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [pool.submit(_fetch_single_feed, idx, url, now) for idx, url in eligible]
+            futures = [pool.submit(_fetch_single_feed, idx, url) for idx, url in eligible]
             for fut in as_completed(futures):
                 feed_url, parsed, http_code, err = fut.result()
                 feed_key = hashlib.md5(feed_url.encode()).hexdigest()[:8]
@@ -707,6 +722,8 @@ def run_scan_cycle() -> None:
             f"({primary_item['score_norm'] if primary_item['score_norm'] is not None else '-'}) "
             f"close={primary_item['close']} [news={news_sentiment:+.2f}, srcs={sources_ok}]"
         )
+    else:
+        append_log("WARN Aucun symbole exploitable retourné par Binance sur ce cycle.")
 
 
 def build_etat_payload(etat: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
@@ -838,26 +855,27 @@ def api_etat() -> tuple[Response, int]:
 
 @app.get("/healthz")
 def healthz() -> tuple[Response, int]:
+    ensure_background_scanner()
     now = time.time()
     with _STATE_LOCK:
         cooldowns_active = sum(1 for _, until in _FEED_COOLDOWNS.items() if now < until)
+        sym_cooldowns_active = sum(1 for _, until in _SYMBOL_COOLDOWNS.items() if now < until)
         last_scan_ts = ETAT.get("last_scan_ts")
-        age_sec = max(0, int(now - last_scan_ts)) if isinstance(last_scan_ts, (int, float)) else None
-        status = ETAT.get("scan_status")
-    return jsonify(
-        {
-            "ok": True,
-            "scan_status": status,
-            "age_sec": age_sec,
-            "symbols": SONAR_SYMBOLS,
-            "news_enabled": SONAR_NEWS_ENABLED,
-            "feeds_in_cooldown": cooldowns_active,
-        }
-    ), 200
+        age_sec = max(0, int(now - last_scan_ts)) if isinstance(last_scan_ts, (int, float)) and last_scan_ts > 0 else None
+        status = str(ETAT.get("scan_status") or "Initialisation")
+        points = len(ETAT.get("marche") or [])
 
-
-ensure_background_scanner()
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    return (
+        jsonify(
+            {
+                "ok": True,
+                "scan_status": status,
+                "age_sec": age_sec,
+                "points": points,
+                "symbols": SONAR_SYMBOLS,
+                "feed_cooldowns_active": cooldowns_active,
+                "symbol_cooldowns_active": sym_cooldowns_active,
+            }
+        ),
+        200,
+    )
