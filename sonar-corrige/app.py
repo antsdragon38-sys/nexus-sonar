@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -207,6 +208,36 @@ def _append_diag_log(message: str) -> None:
             ETAT["logs"] = logs[-100:]
 
 
+# Garde-fou anti-spam : mise en cooldown des symboles rejetés en 400 (ex. faute de frappe)
+_SYMBOL_COOLDOWN_SEC = 900.0
+_symbol_cooldown_until: dict[str, float] = {}
+_symbol_last_logged_at: dict[str, float] = {}
+_symbol_guard_lock = threading.Lock()
+
+
+def _is_symbol_in_cooldown(symbol: str, now: float) -> bool:
+    with _symbol_guard_lock:
+        until = _symbol_cooldown_until.get(symbol, 0.0)
+        if now < until:
+            return True
+        _symbol_cooldown_until.pop(symbol, None)
+        return False
+
+
+def _set_symbol_cooldown(symbol: str, now: float, cooldown_sec: float = _SYMBOL_COOLDOWN_SEC) -> None:
+    with _symbol_guard_lock:
+        _symbol_cooldown_until[symbol] = now + cooldown_sec
+
+
+def _log_symbol_warning_throttled(symbol: str, message: str, now: float, min_interval_sec: float = 900.0) -> None:
+    with _symbol_guard_lock:
+        last_at = _symbol_last_logged_at.get(symbol, 0.0)
+        if now - last_at < min_interval_sec:
+            return
+        _symbol_last_logged_at[symbol] = now
+    logger.warning(message)
+
+
 def _compute_ema(values: list[float], period: int) -> float:
     """Calcule une EMA sans dépendance externe."""
     alpha = 2.0 / (period + 1.0)
@@ -298,36 +329,61 @@ def _compute_eclosion_metrics(
     return round(trend_norm, 4), round(momentum_norm, 4), telemetry
 
 
+def _build_binance_endpoints(query: str) -> tuple[str, ...]:
+    base_raw = os.environ.get("BINANCE_URL", "").strip().rstrip("/")
+    endpoints: list[str] = []
+    if base_raw:
+        if base_raw.endswith("/api/v3/klines"):
+            endpoints.append(f"{base_raw}?{query}")
+        elif base_raw.endswith("/api/v3"):
+            endpoints.append(f"{base_raw}/klines?{query}")
+        else:
+            endpoints.append(f"{base_raw}/api/v3/klines?{query}")
+    for fallback_base in ("https://api.binance.com", "https://data-api.binance.vision"):
+        candidate = f"{fallback_base}/api/v3/klines?{query}"
+        if candidate not in endpoints:
+            endpoints.append(candidate)
+    return tuple(endpoints)
+
+
 def _fetch_binance_klines(
     symbol: str,
     timeframe: str,
     limit: int = 80,
     timeout_sec: float = 8.0,
 ) -> list[dict[str, Any]]:
-    """Récupère les bougies publiques Binance Spot (avec repli sur data-api.binance.vision)."""
+    """Récupère les bougies publiques Binance Spot avec cooldown sur 400 et repli réseau."""
+    norm_symbol = symbol.strip().upper()
+    if not norm_symbol:
+        raise ValueError("Symbole Binance vide.")
+
+    now = time.monotonic()
+    if _is_symbol_in_cooldown(norm_symbol, now):
+        raise RuntimeError(f"Symbole {norm_symbol} en cooldown après rejet 400.")
+
     query = urllib.parse.urlencode(
         {
-            "symbol": symbol.upper(),
+            "symbol": norm_symbol,
             "interval": timeframe,
             "limit": max(20, min(limit, 200)),
         }
     )
-    endpoints = (
-        f"https://api.binance.com/api/v3/klines?{query}",
-        f"https://data-api.binance.vision/api/v3/klines?{query}",
-    )
+    endpoints = _build_binance_endpoints(query)
 
     last_error: Exception | None = None
+    all_http_400 = True
+
     for url in endpoints:
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "NexusSonar/1.1 (+https://mon-sonar-1.onrender.com)"},
+            headers={"User-Agent": "NexusSonar/1.2 (+https://mon-sonar-1.onrender.com)"},
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 raw_body = resp.read().decode("utf-8")
             rows = json.loads(raw_body)
             if not isinstance(rows, list) or not rows:
+                all_http_400 = False
                 continue
             series: list[dict[str, Any]] = []
             for row in rows:
@@ -352,12 +408,33 @@ def _fetch_binance_klines(
                 )
             if series:
                 return series
+            all_http_400 = False
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code != 400:
+                all_http_400 = False
+            _log_symbol_warning_throttled(
+                norm_symbol,
+                f"Échec récupération klines sur {url} : HTTP {exc.code} (cooldown {int(_SYMBOL_COOLDOWN_SEC)}s si 400)",
+                now,
+            )
         except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
             last_error = exc
-            logger.warning("Échec récupération klines sur %s : %s", url, exc)
+            all_http_400 = False
+            _log_symbol_warning_throttled(
+                norm_symbol,
+                f"Échec récupération klines sur {url} : {type(exc).__name__}",
+                now,
+            )
+
+    if all_http_400 and last_error is not None:
+        _set_symbol_cooldown(norm_symbol, now)
+        _append_diag_log(
+            f"eclosion: symbole {norm_symbol} ignoré {int(_SYMBOL_COOLDOWN_SEC)}s (HTTP 400 Binance)"
+        )
 
     if last_error is not None:
-        raise RuntimeError(f"Source Binance indisponible: {last_error}") from last_error
+        raise RuntimeError(f"Source Binance indisponible pour {norm_symbol}: {last_error}") from last_error
     return []
 
 
@@ -376,8 +453,11 @@ def _build_fetch_metrics() -> Callable[[], tuple[str, str, float | None, float |
     def _market_fetch_metrics() -> tuple[str, str, float | None, float | None, list[dict[str, Any]]]:
         best_candidate: tuple[float, str, float | None, float | None, list[dict[str, Any]], dict[str, Any]] | None = None
         last_err: Exception | None = None
+        now = time.monotonic()
 
         for symbol in symbols:
+            if _is_symbol_in_cooldown(symbol, now):
+                continue
             try:
                 series = _fetch_binance_klines(
                     symbol=symbol,
@@ -401,7 +481,6 @@ def _build_fetch_metrics() -> Callable[[], tuple[str, str, float | None, float |
                     best_candidate = candidate
             except Exception as exc:
                 last_err = exc
-                _append_diag_log(f"eclosion fallback ({symbol} {timeframe}): {exc}")
 
         if best_candidate is not None:
             _, chosen_symbol, trend_norm, momentum_norm, series, telemetry = best_candidate
@@ -417,7 +496,12 @@ def _build_fetch_metrics() -> Callable[[], tuple[str, str, float | None, float |
 
         fallback_symbol = symbols[0]
         if last_err is not None:
-            _append_diag_log(f"eclosion: aucune source valide ({last_err})")
+            _log_symbol_warning_throttled(
+                "__all__",
+                f"eclosion: aucune source valide ({type(last_err).__name__})",
+                now,
+                min_interval_sec=300.0,
+            )
         with STATE_LOCK:
             marche_raw = ETAT.get("marche", []) if isinstance(ETAT, dict) else []
             series_fallback = [dict(item) for item in marche_raw if isinstance(item, dict)][-120:]
