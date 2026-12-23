@@ -3,22 +3,21 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Nexus Sonar — Tableau de bord</title>
+  <title>Nexus Sonar — Radar Pépites & Rotation</title>
   <style>
     :root {
-      --bg: #0b1017;
-      --panel: #121a24;
-      --panel-border: #233042;
-      --text: #e6edf5;
-      --muted: #94a3b8;
+      --bg: #0b0e14;
+      --panel: #121722;
+      --panel-2: #182030;
+      --border: #253046;
+      --text: #e6edf7;
+      --muted: #8fa0bc;
       --accent: #38bdf8;
-      --ema21: #f59e0b;
-      --ema200: #a855f7;
       --ok: #22c55e;
       --warn: #f59e0b;
-      --err: #ef4444;
+      --bad: #ef4444;
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --sans: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
     }
 
     * { box-sizing: border-box; }
@@ -28,521 +27,696 @@
       background: var(--bg);
       color: var(--text);
       font-family: var(--sans);
-      line-height: 1.5;
+      line-height: 1.45;
     }
 
-    .container {
-      max-width: 1180px;
+    .wrap {
+      max-width: 1380px;
       margin: 0 auto;
-      padding: 24px 16px 48px;
+      padding: 18px 20px 36px;
     }
 
     header {
       display: flex;
       flex-wrap: wrap;
+      gap: 12px;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 20px;
+      margin-bottom: 16px;
     }
 
-    h1 { margin: 0; font-size: 1.4rem; letter-spacing: 0.01em; }
-    .subtitle { margin: 2px 0 0; color: var(--muted); font-size: 0.9rem; }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
 
-    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.2rem;
+      letter-spacing: 0.02em;
+    }
 
-    button, input, select {
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-family: var(--mono);
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .pill.ok { color: var(--ok); border-color: rgba(34, 197, 94, 0.35); }
+    .pill.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.35); }
+    .pill.bad { color: var(--bad); border-color: rgba(239, 68, 68, 0.35); }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    select, input, button {
       background: var(--panel);
       color: var(--text);
-      border: 1px solid var(--panel-border);
+      border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 8px 12px;
-      font-size: 0.9rem;
+      padding: 7px 10px;
+      font-size: 0.85rem;
+      font-family: var(--sans);
     }
 
-    button { cursor: pointer; font-weight: 600; }
-    button:hover { border-color: var(--accent); }
+    button {
+      cursor: pointer;
+      background: var(--panel-2);
+      font-weight: 600;
+    }
 
-    .grid {
+    button:hover { border-color: var(--accent); }
+    button.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-      gap: 12px;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 10px;
       margin-bottom: 16px;
+    }
+
+    @media (max-width: 1100px) {
+      .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 620px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 13px;
+    }
+
+    .kpi .label {
+      font-size: 0.74rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .kpi .val {
+      margin-top: 4px;
+      font-family: var(--mono);
+      font-size: 1.08rem;
+      font-weight: 700;
+    }
+
+    .kpi .sub {
+      margin-top: 2px;
+      font-size: 0.75rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .main-grid {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 14px;
+      align-items: start;
+    }
+
+    @media (max-width: 1050px) {
+      .main-grid { grid-template-columns: 1fr; }
     }
 
     .card {
       background: var(--panel);
-      border: 1px solid var(--panel-border);
+      border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 14px 16px;
+      padding: 14px;
+      margin-bottom: 14px;
     }
 
-    .card-label {
-      color: var(--muted);
-      font-size: 0.78rem;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-    }
-
-    .card-value {
-      margin-top: 6px;
-      font-size: 1.1rem;
-      font-weight: 700;
-      font-family: var(--mono);
-    }
-
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 2px 10px;
-      border-radius: 999px;
-      font-size: 0.85rem;
-      border: 1px solid var(--panel-border);
-    }
-
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-    .dot.ok { background: var(--ok); }
-    .dot.warn { background: var(--warn); }
-    .dot.err { background: var(--err); }
-
-    .section { margin-top: 18px; }
-
-    .section-header {
+    .card-head {
       display: flex;
       flex-wrap: wrap;
+      gap: 8px;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 8px;
+      margin-bottom: 10px;
     }
 
-    .section-title { margin: 0; font-size: 1rem; }
-
-    .chart-wrap {
-      background: var(--panel);
-      border: 1px solid var(--panel-border);
-      border-radius: 12px;
-      padding: 12px;
+    .card-head h2 {
+      margin: 0;
+      font-size: 0.98rem;
     }
 
-    canvas {
-      display: block;
-      width: 100%;
-      height: 300px;
-    }
-
-    .legend {
+    .tabs {
       display: flex;
-      gap: 14px;
-      font-size: 0.82rem;
-      color: var(--muted);
-      font-family: var(--mono);
+      gap: 6px;
+      flex-wrap: wrap;
     }
 
     .table-wrap {
-      background: var(--panel);
-      border: 1px solid var(--panel-border);
-      border-radius: 12px;
       overflow-x: auto;
+      max-height: 440px;
     }
 
-    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+
     th, td {
-      padding: 9px 12px;
-      border-bottom: 1px solid var(--panel-border);
+      padding: 8px 9px;
+      border-bottom: 1px solid rgba(37, 48, 70, 0.7);
       text-align: left;
       white-space: nowrap;
       font-family: var(--mono);
     }
-    th { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; }
-    tr:last-child td { border-bottom: none; }
 
-    pre {
-      margin: 0;
-      background: var(--panel);
-      border: 1px solid var(--panel-border);
-      border-radius: 12px;
-      padding: 14px;
-      font-family: var(--mono);
-      font-size: 0.84rem;
-      overflow: auto;
-      max-height: 340px;
-      white-space: pre-wrap;
-      word-break: break-word;
+    th {
+      position: sticky;
+      top: 0;
+      background: var(--panel-2);
+      color: var(--muted);
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      cursor: pointer;
+      user-select: none;
     }
 
-    .muted { color: var(--muted); font-size: 0.85rem; }
+    tbody tr {
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+
+    tbody tr:hover { background: rgba(56, 189, 248, 0.08); }
+    tbody tr.selected { background: rgba(56, 189, 248, 0.16); }
+
     .pos { color: var(--ok); }
-    .neg { color: var(--err); }
+    .neg { color: var(--bad); }
+    .muted { color: var(--muted); }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      border: 1px solid transparent;
+    }
+
+    .badge.ECLOSION { color: var(--ok); background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.35); }
+    .badge.RADAR { color: var(--accent); background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.35); }
+    .badge.NEUTRE, .badge.INSUFFISANT { color: var(--muted); background: rgba(143, 160, 188, 0.12); }
+    .badge.flag-OK { color: var(--ok); }
+    .badge.flag-LOW_LIQ, .badge.flag-EXTENDED, .badge.flag-DATA_GAP { color: var(--warn); background: rgba(245, 158, 11, 0.14); }
+
+    canvas {
+      width: 100%;
+      height: 290px;
+      display: block;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+    }
+
+    .meta-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+
+    .logs {
+      font-family: var(--mono);
+      font-size: 0.77rem;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      max-height: 200px;
+      overflow-y: auto;
+      color: var(--muted);
+    }
+
+    .logs div { padding: 2px 0; }
+    .empty-note {
+      padding: 14px;
+      border-radius: 8px;
+      background: var(--panel-2);
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
   </style>
 </head>
 <body>
-  <div class="container">
+  <div class="wrap">
     <header>
-      <div>
+      <div class="brand">
         <h1>Nexus Sonar</h1>
-        <p class="subtitle">Supervision temps réel — rotation spot, alertes et journaux</p>
+        <span id="statusPill" class="pill">Initialisation</span>
+        <span id="modePill" class="pill">mode: —</span>
       </div>
       <div class="controls">
-        <button id="btn-refresh" type="button">Actualiser</button>
-        <select id="poll-interval" aria-label="Intervalle de rafraîchissement">
-          <option value="0">Manuel</option>
-          <option value="5000" selected>5 s</option>
-          <option value="15000">15 s</option>
-          <option value="30000">30 s</option>
+        <label class="muted" for="symbolSelect" style="font-size:0.82rem;">Actif :</label>
+        <select id="symbolSelect">
+          <option value="">Auto (Top)</option>
         </select>
-        <label class="muted">
-          <input id="auto-scroll" type="checkbox" checked /> Auto-scroll
-        </label>
+        <button id="refreshBtn" type="button">Actualiser</button>
+        <button id="autoBtn" type="button" class="active">Auto 15s</button>
       </div>
     </header>
 
-    <div class="grid">
-      <div class="card">
-        <div class="card-label">Santé (/healthz)</div>
-        <div class="card-value">
-          <span class="badge">
-            <span id="health-dot" class="dot"></span>
-            <span id="health-text">Vérification...</span>
-          </span>
-        </div>
+    <section class="kpi-grid">
+      <div class="kpi">
+        <div class="label">Régime</div>
+        <div id="kpiRegime" class="val">—</div>
+        <div id="kpiScore" class="sub">score: —</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Pépites (OK)</div>
+        <div id="kpiPepites" class="val">0</div>
+        <div id="kpiPepitesSub" class="sub">seuil: 0.62</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Cycles Scan</div>
+        <div id="kpiCycles" class="val">0</div>
+        <div id="kpiCache" class="sub">cache: 0/0</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Rotation Lot</div>
+        <div id="kpiLot" class="val">—</div>
+        <div id="kpiPinned" class="sub">épinglé: —</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Âge Donnée</div>
+        <div id="kpiAge" class="val">—</div>
+        <div id="kpiUpdated" class="sub">maj: —</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Erreurs</div>
+        <div id="kpiErr" class="val">0</div>
+        <div id="kpiErrMsg" class="sub">aucune</div>
+      </div>
+    </section>
+
+    <div class="main-grid">
+      <div>
+        <section class="card">
+          <div class="card-head">
+            <h2>Radar Pépites & Éclosions</h2>
+            <div class="tabs">
+              <button type="button" class="tab-btn active" data-filter="ALL">Tous</button>
+              <button type="button" class="tab-btn" data-filter="ECLOSION">Éclosions</button>
+              <button type="button" class="tab-btn" data-filter="RADAR">Radar</button>
+              <input id="searchInput" type="search" placeholder="Filtrer (ex. SOL, ARB)..." style="width:165px;" />
+            </div>
+          </div>
+          <div id="pepitesBanner" class="empty-note" style="margin-bottom:10px; display:none;"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-sort="symbol">Symbole</th>
+                  <th data-sort="phase">Phase</th>
+                  <th data-sort="score_global">Score</th>
+                  <th data-sort="delta_pct">Var %</th>
+                  <th data-sort="vol_ratio">Vol Ratio</th>
+                  <th data-sort="range_pct">Range %</th>
+                  <th data-sort="risk_flag">Risque</th>
+                </tr>
+              </thead>
+              <tbody id="radarBody">
+                <tr><td colspan="7" class="muted">Chargement du radar...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Journal Scanner</h2>
+            <span id="logCount" class="pill">0 entrées</span>
+          </div>
+          <div id="logsBox" class="logs">Aucune entrée.</div>
+        </section>
       </div>
 
-      <div class="card">
-        <div class="card-label">État scanner</div>
-        <div class="card-value" id="etat-status">—</div>
-      </div>
-
-      <div class="card">
-        <div class="card-label">Rotation / Univers</div>
-        <div class="card-value" id="rotation-info">—</div>
-      </div>
-
-      <div class="card">
-        <div class="card-label">Âge scan</div>
-        <div class="card-value" id="age-sec">—</div>
-      </div>
-
-      <div class="card">
-        <div class="card-label">Entrées de journal</div>
-        <div class="card-value" id="logs-count">0</div>
-      </div>
-
-      <div class="card">
-        <div class="card-label">Dernière mise à jour</div>
-        <div class="card-value" id="last-update">—</div>
+      <div>
+        <section class="card">
+          <div class="card-head">
+            <h2 id="chartTitle">Graphique — —</h2>
+            <span id="chartTimeframe" class="pill">—</span>
+          </div>
+          <canvas id="priceCanvas" width="760" height="290"></canvas>
+          <div class="meta-grid">
+            <div class="meta-box"><span class="muted">Close</span><div id="mClose">—</div></div>
+            <div class="meta-box"><span class="muted">EMA21 / EMA200</span><div id="mEma">—</div></div>
+            <div class="meta-box"><span class="muted">RSI / ATR%</span><div id="mRsiAtr">—</div></div>
+            <div class="meta-box"><span class="muted">Vol Ratio</span><div id="mVol">—</div></div>
+            <div class="meta-box"><span class="muted">Buy Pressure</span><div id="mBuyP">—</div></div>
+            <div class="meta-box"><span class="muted">Raison</span><div id="mReason">—</div></div>
+          </div>
+        </section>
       </div>
     </div>
-
-    <section class="section">
-      <div class="section-header">
-        <h2 class="section-title" id="chart-title">Graphique marché (Close / EMA21 / EMA200)</h2>
-        <div class="legend">
-          <span style="color:#38bdf8;">— Close</span>
-          <span style="color:#f59e0b;">— EMA21</span>
-          <span style="color:#a855f7;">— EMA200</span>
-        </div>
-      </div>
-      <div class="chart-wrap">
-        <canvas id="price-chart" width="1120" height="300"></canvas>
-      </div>
-    </section>
-
-    <section class="section">
-      <div class="section-header">
-        <h2 class="section-title">Classement actifs (cache glissant)</h2>
-        <span class="muted" id="pinned-info">Épinglés : —</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Symbole</th>
-              <th>Phase</th>
-              <th>Close</th>
-              <th>Delta %</th>
-              <th>RSI</th>
-              <th>MACD</th>
-              <th>EMA21</th>
-              <th>EMA200</th>
-            </tr>
-          </thead>
-          <tbody id="eclosions-body">
-            <tr><td colspan="8" class="muted">En attente de données...</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="section">
-      <div class="section-header">
-        <h2 class="section-title">Journaux</h2>
-        <input id="log-filter" type="search" placeholder="Filtrer les logs..." aria-label="Filtrer les logs" />
-      </div>
-      <pre id="logs-output">Aucun journal.</pre>
-    </section>
-
-    <section class="section">
-      <div class="section-header">
-        <h2 class="section-title">Payload brut (/api/etat)</h2>
-      </div>
-      <pre id="raw-output">{}</pre>
-    </section>
   </div>
 
   <script>
-    const btnRefresh = document.getElementById("btn-refresh");
-    const pollSelect = document.getElementById("poll-interval");
-    const autoScrollCb = document.getElementById("auto-scroll");
-    const logFilterInput = document.getElementById("log-filter");
+    const state = {
+      selectedSymbol: "",
+      filterPhase: "ALL",
+      search: "",
+      sortKey: "score_global",
+      sortDir: -1,
+      autoRefresh: true,
+      timerId: null,
+      abortCtrl: null,
+      lastPayload: null,
+    };
 
-    const healthDot = document.getElementById("health-dot");
-    const healthText = document.getElementById("health-text");
-    const etatStatusEl = document.getElementById("etat-status");
-    const rotationInfoEl = document.getElementById("rotation-info");
-    const ageSecEl = document.getElementById("age-sec");
-    const logsCountEl = document.getElementById("logs-count");
-    const lastUpdateEl = document.getElementById("last-update");
-    const pinnedInfoEl = document.getElementById("pinned-info");
-    const chartTitleEl = document.getElementById("chart-title");
-    const chartCanvas = document.getElementById("price-chart");
-    const eclosionsBodyEl = document.getElementById("eclosions-body");
-    const logsOutputEl = document.getElementById("logs-output");
-    const rawOutputEl = document.getElementById("raw-output");
+    const fmtNum = (v, d = 2) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n.toFixed(d) : "—";
+    };
 
-    let timerId = null;
-    let latestLogs = [];
+    const escapeHtml = (s) => String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
 
-    function setHealthBadge(state, label) {
-      healthDot.className = "dot " + state;
-      healthText.textContent = label;
+    function syncSymbolSelect(eclosions, activeSymbol) {
+      const sel = document.getElementById("symbolSelect");
+      const symbols = Array.from(new Set([
+        ...(Array.isArray(eclosions) ? eclosions.map((r) => r.symbol).filter(Boolean) : []),
+        activeSymbol,
+      ].filter(Boolean))).sort();
+
+      const currentVal = state.selectedSymbol || "";
+      const optionsHtml = ['<option value="">Auto (Top)</option>']
+        .concat(symbols.map((sym) => `<option value="${escapeHtml(sym)}">${escapeHtml(sym)}</option>`));
+      sel.innerHTML = optionsHtml.join("");
+      sel.value = symbols.includes(currentVal) ? currentVal : "";
     }
 
-    function drawLine(ctx, series, key, color, minV, maxV, padL, padT, plotW, plotH) {
-      const pts = series
-        .map((row, i) => ({ i, v: Number(row[key]) }))
-        .filter((p) => Number.isFinite(p.v));
-      if (pts.length < 2) return;
+    function renderKpis(data) {
+      const snap = data.snapshot || {};
+      const stats = data.scanner_stats || {};
+      const rot = data.rotation || {};
+      const pepites = Array.isArray(data.pepites) ? data.pepites : [];
+      const errCount = Number(data.consecutive_errors || 0);
 
-      ctx.beginPath();
-      ctx.strokeStyle = color;
+      const statusPill = document.getElementById("statusPill");
+      const scanStatus = data.scan_status || data.status || "—";
+      statusPill.textContent = scanStatus;
+      statusPill.className = "pill " + (errCount === 0 ? "ok" : errCount < 3 ? "warn" : "bad");
+
+      const modePill = document.getElementById("modePill");
+      modePill.textContent = `mode: ${data.scanner_mode || "—"}`;
+
+      document.getElementById("kpiRegime").textContent = snap.regime || data.regime || "—";
+      document.getElementById("kpiScore").textContent = `score: ${fmtNum(snap.score, 4)}`;
+
+      document.getElementById("kpiPepites").textContent = String(pepites.length);
+      document.getElementById("kpiPepitesSub").textContent = pepites.length
+        ? `top: ${pepites[0].symbol} (${fmtNum(pepites[0].score_global, 3)})`
+        : "aucune cassure validée";
+
+      document.getElementById("kpiCycles").textContent = String(stats.cycles ?? 0);
+      document.getElementById("kpiCache").textContent = `cache: ${stats.cached_symbols ?? 0}/${stats.universe_size ?? 0}`;
+
+      const lotIdx = Number(rot.last_batch_index ?? 0) + 1;
+      const lotTot = Number(rot.last_batch_total ?? 1);
+      document.getElementById("kpiLot").textContent = `${lotIdx}/${lotTot}`;
+      const pinned = Array.isArray(rot.pinned_symbols) ? rot.pinned_symbols.join(", ") : "—";
+      document.getElementById("kpiPinned").textContent = `épinglé: ${pinned || "—"}`;
+
+      const age = data.age_sec ?? snap.age_sec;
+      document.getElementById("kpiAge").textContent = age !== null && age !== undefined ? `${fmtNum(age, 1)}s` : "—";
+      document.getElementById("kpiUpdated").textContent = `maj: ${data.last_ok_at ? data.last_ok_at.slice(11, 19) + " UTC" : "—"}`;
+
+      document.getElementById("kpiErr").textContent = String(errCount);
+      document.getElementById("kpiErrMsg").textContent = data.last_error ? String(data.last_error).slice(0, 32) : "aucune";
+    }
+
+    function renderRadar(data) {
+      const pepites = Array.isArray(data.pepites) ? data.pepites : [];
+      const eclosions = Array.isArray(data.eclosions) ? data.eclosions : [];
+      const activeSym = (data.snapshot && data.snapshot.symbol) || "";
+
+      const banner = document.getElementById("pepitesBanner");
+      if (pepites.length === 0) {
+        const best = eclosions[0];
+        banner.style.display = "block";
+        banner.innerHTML = best
+          ? `Aucune pépite validée (<code>ECLOSION</code> + <code>OK</code>) pour l'instant. Meilleur candidat : <strong>${escapeHtml(best.symbol)}</strong> (${escapeHtml(best.phase)}, score <code>${fmtNum(best.score_global, 4)}</code>, vol_ratio <code>${fmtNum(best.vol_ratio, 2)}</code>).`
+          : "Aucune donnée de scoring disponible pour le moment.";
+      } else {
+        banner.style.display = "none";
+      }
+
+      const q = state.search.trim().toUpperCase();
+      let rows = eclosions.filter((r) => {
+        if (state.filterPhase === "ECLOSION" && r.phase !== "ECLOSION") return false;
+        if (state.filterPhase === "RADAR" && r.phase !== "RADAR") return false;
+        if (q && !String(r.symbol || "").toUpperCase().includes(q)) return false;
+        return true;
+      });
+
+      rows = rows.slice().sort((a, b) => {
+        const k = state.sortKey;
+        const va = a[k];
+        const vb = b[k];
+        if (k === "symbol" || k === "phase" || k === "risk_flag") {
+          return String(va || "").localeCompare(String(vb || "")) * state.sortDir;
+        }
+        const na = Number.isFinite(Number(va)) ? Number(va) : -Infinity;
+        const nb = Number.isFinite(Number(vb)) ? Number(vb) : -Infinity;
+        return (na - nb) * state.sortDir;
+      });
+
+      const tbody = document.getElementById("radarBody");
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="muted">Aucun actif ne correspond au filtre.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = rows.map((r) => {
+        const delta = Number(r.delta_pct);
+        const deltaCls = Number.isFinite(delta) ? (delta >= 0 ? "pos" : "neg") : "muted";
+        const selectedCls = r.symbol === activeSym ? "selected" : "";
+        const phase = escapeHtml(r.phase || "NEUTRE");
+        const flag = escapeHtml(r.risk_flag || "OK");
+        return `
+          <tr class="${selectedCls}" data-symbol="${escapeHtml(r.symbol)}">
+            <td><strong>${escapeHtml(r.symbol)}</strong></td>
+            <td><span class="badge ${phase}">${phase}</span></td>
+            <td>${fmtNum(r.score_global, 4)}</td>
+            <td class="${deltaCls}">${Number.isFinite(delta) ? (delta >= 0 ? "+" : "") + delta.toFixed(2) + "%" : "—"}</td>
+            <td>${fmtNum(r.vol_ratio, 2)}x</td>
+            <td>${fmtNum(r.range_pct, 2)}%</td>
+            <td><span class="badge flag-${flag}">${flag}</span></td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function renderChartAndMeta(data) {
+      const candles = Array.isArray(data.marche) ? data.marche : [];
+      const snap = data.snapshot || {};
+      const sym = snap.symbol || "—";
+
+      document.getElementById("chartTitle").textContent = `Graphique — ${sym}`;
+      document.getElementById("chartTimeframe").textContent = snap.timeframe || "—";
+
+      const last = candles.length ? candles[candles.length - 1] : {};
+      document.getElementById("mClose").textContent = fmtNum(last.close, 5);
+      document.getElementById("mEma").textContent = `${fmtNum(last.ema21, 4)} / ${fmtNum(last.ema200, 4)}`;
+      document.getElementById("mRsiAtr").textContent = `${fmtNum(last.rsi, 1)} / ${fmtNum(last.atr_pct, 2)}%`;
+      document.getElementById("mVol").textContent = `${fmtNum(last.vol_ratio, 2)}x`;
+      document.getElementById("mBuyP").textContent = last.buy_pressure !== null && last.buy_pressure !== undefined
+        ? `${(Number(last.buy_pressure) * 100).toFixed(1)}%`
+        : "—";
+      document.getElementById("mReason").textContent = snap.reason || "—";
+
+      const canvas = document.getElementById("priceCanvas");
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      const closes = candles.map((c) => Number(c.close)).filter((n) => Number.isFinite(n));
+      if (closes.length < 2) {
+        ctx.fillStyle = "#8fa0bc";
+        ctx.font = "14px monospace";
+        ctx.fillText("Historique insuffisant pour tracer la courbe.", 24, h / 2);
+        return;
+      }
+
+      const pad = { top: 18, right: 16, bottom: 24, left: 16 };
+      const plotW = w - pad.left - pad.right;
+      const plotH = h - pad.top - pad.bottom;
+      const minV = Math.min(...closes);
+      const maxV = Math.max(...closes);
+      const span = maxV - minV || 1;
+
+      const xAt = (i) => pad.left + (i / (closes.length - 1)) * plotW;
+      const yAt = (v) => pad.top + (1 - (v - minV) / span) * plotH;
+
+      ctx.strokeStyle = "rgba(143, 160, 188, 0.14)";
+      ctx.lineWidth = 1;
+      for (let g = 0; g <= 4; g++) {
+        const y = pad.top + (g / 4) * plotH;
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(w - pad.right, y);
+        ctx.stroke();
+      }
+
+      ctx.strokeStyle = "#38bdf8";
       ctx.lineWidth = 2;
-      pts.forEach((p, idx) => {
-        const x = padL + (p.i / Math.max(1, series.length - 1)) * plotW;
-        const y = padT + (1 - (p.v - minV) / (maxV - minV || 1)) * plotH;
-        if (idx === 0) ctx.moveTo(x, y);
+      ctx.beginPath();
+      closes.forEach((v, i) => {
+        const x = xAt(i);
+        const y = yAt(v);
+        if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
       ctx.stroke();
-    }
 
-    function renderChart(candles, symbolLabel) {
-      const dpr = window.devicePixelRatio || 1;
-      const cssW = chartCanvas.clientWidth || 1120;
-      const cssH = 300;
-      chartCanvas.width = Math.round(cssW * dpr);
-      chartCanvas.height = Math.round(cssH * dpr);
-
-      const ctx = chartCanvas.getContext("2d");
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, cssW, cssH);
-
-      chartTitleEl.textContent = `Graphique marché — ${symbolLabel || "ADAUSDT"} (Close / EMA21 / EMA200)`;
-
-      if (!Array.isArray(candles) || candles.length < 2) {
-        ctx.fillStyle = "#94a3b8";
-        ctx.font = "14px monospace";
-        ctx.fillText("En attente de bougies (marche)...", 24, cssH / 2);
-        return;
-      }
-
-      const vals = [];
-      for (const row of candles) {
-        for (const k of ["close", "ema21", "ema200"]) {
-          const n = Number(row[k]);
-          if (Number.isFinite(n)) vals.push(n);
-        }
-      }
-      if (vals.length < 2) return;
-
-      const minV = Math.min(...vals);
-      const maxV = Math.max(...vals);
-      const padL = 68, padR = 16, padT = 16, padB = 28;
-      const plotW = Math.max(10, cssW - padL - padR);
-      const plotH = Math.max(10, cssH - padT - padB);
-
-      ctx.strokeStyle = "#233042";
-      ctx.lineWidth = 1;
-      for (let g = 0; g <= 4; g++) {
-        const y = padT + (g / 4) * plotH;
+      const ema21Series = candles.map((c) => Number(c.ema21));
+      if (ema21Series.filter(Number.isFinite).length === closes.length) {
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.moveTo(padL, y);
-        ctx.lineTo(cssW - padR, y);
+        ema21Series.forEach((v, i) => {
+          const x = xAt(i);
+          const y = yAt(v);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
         ctx.stroke();
-
-        const labelVal = maxV - (g / 4) * (maxV - minV);
-        ctx.fillStyle = "#94a3b8";
-        ctx.font = "11px monospace";
-        ctx.fillText(labelVal.toFixed(4), 8, y + 4);
       }
 
-      drawLine(ctx, candles, "ema200", "#a855f7", minV, maxV, padL, padT, plotW, plotH);
-      drawLine(ctx, candles, "ema21", "#f59e0b", minV, maxV, padL, padT, plotW, plotH);
-      drawLine(ctx, candles, "close", "#38bdf8", minV, maxV, padL, padT, plotW, plotH);
+      ctx.fillStyle = "#8fa0bc";
+      ctx.font = "12px monospace";
+      ctx.fillText(`min: ${minV.toFixed(5)}`, pad.left, h - 6);
+      ctx.fillText(`max: ${maxV.toFixed(5)}`, w - 150, h - 6);
     }
 
-    function renderMarcheRows(candles, symbolLabel) {
-      eclosionsBodyEl.textContent = "";
-      if (!Array.isArray(candles) || candles.length === 0) {
-        const tr = document.createElement("tr");
-        const td = document.createElement("td");
-        td.colSpan = 8;
-        td.className = "muted";
-        td.textContent = "Aucun symbole analysé pour le moment.";
-        tr.appendChild(td);
-        eclosionsBodyEl.appendChild(tr);
+    function renderLogs(data) {
+      const logs = Array.isArray(data.logs) ? data.logs : [];
+      document.getElementById("logCount").textContent = `${logs.length} entrées`;
+      const box = document.getElementById("logsBox");
+      if (!logs.length) {
+        box.textContent = "Aucune entrée.";
         return;
       }
-
-      const recent = candles.slice(-20).reverse();
-      recent.forEach((row, idx, arr) => {
-        const prev = arr[idx + 1];
-        const close = Number(row.close);
-        const prevClose = prev ? Number(prev.close) : NaN;
-        const delta = Number.isFinite(close) && Number.isFinite(prevClose) && prevClose !== 0
-          ? ((close - prevClose) / prevClose) * 100
-          : Number(row.delta_pct ?? NaN);
-
-        const tr = document.createElement("tr");
-        const cells = [
-          String(row.symbol ?? symbolLabel ?? "ADAUSDT"),
-          String(row.phase ?? (Number.isFinite(delta) ? (delta >= 0 ? "BULL" : "BEAR") : "—")),
-          Number.isFinite(close) ? close.toFixed(4) : "—",
-          Number.isFinite(delta) ? (delta >= 0 ? "+" : "") + delta.toFixed(2) + "%" : "—",
-          row.rsi != null ? Number(row.rsi).toFixed(1) : "—",
-          row.macd != null ? Number(row.macd).toFixed(5) : "—",
-          row.ema21 != null ? Number(row.ema21).toFixed(4) : "—",
-          row.ema200 != null ? Number(row.ema200).toFixed(4) : "—",
-        ];
-
-        cells.forEach((val, cIdx) => {
-          const td = document.createElement("td");
-          td.textContent = val;
-          if (cIdx === 3 && Number.isFinite(delta)) {
-            td.className = delta >= 0 ? "pos" : "neg";
-          }
-          tr.appendChild(td);
-        });
-        eclosionsBodyEl.appendChild(tr);
-      });
-    }
-
-    function renderLogs() {
-      const needle = logFilterInput.value.trim().toLowerCase();
-      const filtered = needle
-        ? latestLogs.filter((entry) => String(entry).toLowerCase().includes(needle))
-        : latestLogs;
-
-      logsCountEl.textContent = String(filtered.length);
-      logsOutputEl.textContent = filtered.length > 0 ? filtered.join("\n") : "Aucun journal correspondant.";
-
-      if (autoScrollCb.checked) {
-        logsOutputEl.scrollTop = logsOutputEl.scrollHeight;
-      }
-    }
-
-    async function fetchHealth() {
-      try {
-        const res = await fetch("/healthz", { cache: "no-store" });
-        if (!res.ok) {
-          setHealthBadge("err", "HTTP " + res.status);
-          return;
-        }
-        const data = await res.json();
-        if (data && data.status === "ok") {
-          const running = data.scanner_running ? "LIVE" : "IDLE";
-          setHealthBadge(data.scanner_running ? "ok" : "warn", running);
-        } else {
-          setHealthBadge("warn", "Dégradé");
-        }
-      } catch (_err) {
-        setHealthBadge("err", "Indisponible");
-      }
+      box.innerHTML = logs.slice().reverse().map((line) => `<div>${escapeHtml(line)}</div>`).join("");
     }
 
     async function fetchEtat() {
+      if (state.abortCtrl) state.abortCtrl.abort();
+      const ctrl = new AbortController();
+      state.abortCtrl = ctrl;
+
+      const qs = state.selectedSymbol ? `?symbol=${encodeURIComponent(state.selectedSymbol)}` : "";
       try {
-        const res = await fetch("/api/etat", { cache: "no-store" });
-        if (!res.ok) throw new Error("HTTP " + res.status);
+        const res = await fetch(`/api/etat${qs}`, { cache: "no-store", signal: ctrl.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        state.lastPayload = data;
 
-        const statusVal = data.scan_status ?? data.status ?? "inconnu";
-        etatStatusEl.textContent = String(statusVal);
-
-        const stats = data.scanner_stats || {};
-        const cycles = stats.cycles ?? stats.runs ?? "—";
-        rotationInfoEl.textContent = `Cycles: ${cycles}`;
-
-        let ageLabel = "—";
-        if (data.age_sec != null) {
-          ageLabel = `${data.age_sec}s`;
-        } else if (data.last_ok_at) {
-          const diffSec = Math.max(0, Math.round((Date.now() - Date.parse(data.last_ok_at)) / 1000));
-          if (Number.isFinite(diffSec)) ageLabel = `${diffSec}s`;
-        }
-        ageSecEl.textContent = ageLabel;
-
-        latestLogs = Array.isArray(data.logs) ? data.logs : [];
-        const symMatch = latestLogs.length ? String(latestLogs[latestLogs.length - 1]).match(/\b[A-Z0-9]+USDT\b/) : null;
-        const symbolLabel = (data.snapshot && data.snapshot.symbol) || (symMatch ? symMatch[0] : "ADAUSDT");
-        pinnedInfoEl.textContent = "Actif : " + symbolLabel;
-
-        const candles = Array.isArray(data.marche) && data.marche.length
-          ? data.marche
-          : (Array.isArray(data.eclosions) ? data.eclosions : []);
-
-        renderChart(candles, symbolLabel);
-        renderMarcheRows(candles, symbolLabel);
-
-        rawOutputEl.textContent = JSON.stringify(data, null, 2);
-        renderLogs();
-        lastUpdateEl.textContent = new Date().toLocaleTimeString("fr-FR");
+        const activeSym = (data.snapshot && data.snapshot.symbol) || "";
+        syncSymbolSelect(data.eclosions, activeSym);
+        renderKpis(data);
+        renderRadar(data);
+        renderChartAndMeta(data);
+        renderLogs(data);
       } catch (err) {
-        etatStatusEl.textContent = "erreur";
-        rawOutputEl.textContent = "Erreur chargement /api/etat : " + err.message;
+        if (err.name === "AbortError") return;
+        const pill = document.getElementById("statusPill");
+        pill.textContent = "Erreur fetch";
+        pill.className = "pill bad";
       }
     }
 
-    async function refreshAll() {
-      await Promise.all([fetchHealth(), fetchEtat()]);
-    }
-
-    function configurePolling() {
-      if (timerId !== null) {
-        window.clearInterval(timerId);
-        timerId = null;
-      }
-      const intervalMs = Number(pollSelect.value);
-      if (Number.isFinite(intervalMs) && intervalMs > 0) {
-        timerId = window.setInterval(refreshAll, intervalMs);
+    function resetAutoTimer() {
+      if (state.timerId) clearInterval(state.timerId);
+      if (state.autoRefresh) {
+        state.timerId = setInterval(fetchEtat, 15000);
       }
     }
 
-    btnRefresh.addEventListener("click", refreshAll);
-    pollSelect.addEventListener("change", configurePolling);
-    logFilterInput.addEventListener("input", renderLogs);
-    window.addEventListener("resize", () => {
-      const raw = rawOutputEl.textContent;
-      try {
-        const d = JSON.parse(raw);
-        const c = Array.isArray(d.marche) ? d.marche : [];
-        renderChart(c, (d.snapshot && d.snapshot.symbol) || "ADAUSDT");
-      } catch (_e) {}
+    document.getElementById("symbolSelect").addEventListener("change", (e) => {
+      state.selectedSymbol = e.target.value;
+      fetchEtat();
     });
 
-    refreshAll();
-    configurePolling();
+    document.getElementById("radarBody").addEventListener("click", (e) => {
+      const tr = e.target.closest("tr[data-symbol]");
+      if (!tr) return;
+      state.selectedSymbol = tr.dataset.symbol || "";
+      fetchEtat();
+    });
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.filterPhase = btn.dataset.filter || "ALL";
+        if (state.lastPayload) renderRadar(state.lastPayload);
+      });
+    });
+
+    document.querySelectorAll("th[data-sort]").forEach((th) => {
+      th.addEventListener("click", () => {
+        const key = th.dataset.sort;
+        if (state.sortKey === key) state.sortDir *= -1;
+        else {
+          state.sortKey = key;
+          state.sortDir = key === "symbol" ? 1 : -1;
+        }
+        if (state.lastPayload) renderRadar(state.lastPayload);
+      });
+    });
+
+    document.getElementById("searchInput").addEventListener("input", (e) => {
+      state.search = e.target.value;
+      if (state.lastPayload) renderRadar(state.lastPayload);
+    });
+
+    document.getElementById("refreshBtn").addEventListener("click", fetchEtat);
+
+    document.getElementById("autoBtn").addEventListener("click", (e) => {
+      state.autoRefresh = !state.autoRefresh;
+      e.target.classList.toggle("active", state.autoRefresh);
+      resetAutoTimer();
+    });
+
+    fetchEtat();
+    resetAutoTimer();
   </script>
 </body>
 </html>
