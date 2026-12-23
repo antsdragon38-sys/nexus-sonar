@@ -1,194 +1,85 @@
-<!doctype html>
-<html lang="fr">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Nexus Sonar — Tableau de bord</title>
-  <style>
-    :root {
-      --bg: #0b1020;
-      --panel: #131b31;
-      --text: #e6edf7;
-      --muted: #93a4c3;
-      --ok: #16a34a;
-      --warn: #d97706;
-      --err: #dc2626;
-      --line: #38bdf8;
-      --border: #243252;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      padding: 24px;
-    }
-    header {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 20px;
-    }
-    h1 { margin: 0; font-size: 1.5rem; }
-    .badge {
-      padding: 6px 12px;
-      border-radius: 999px;
-      font-weight: 700;
-      font-size: 0.85rem;
-      background: var(--panel);
-      border: 1px solid var(--border);
-    }
-    .badge.HAUSSIER { border-color: var(--ok); color: #86efac; }
-    .badge.BAISSIER { border-color: var(--err); color: #fca5a5; }
-    .badge.NEUTRE { border-color: var(--line); color: #7dd3fc; }
-    .badge.STALE, .badge.INVALID { border-color: var(--warn); color: #fcd34d; }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 14px;
-      margin-bottom: 20px;
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
-    }
-    .label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; }
-    .value { font-size: 1.4rem; font-weight: 700; margin-top: 6px; }
-    svg {
-      width: 100%;
-      height: 240px;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-    }
-    pre {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px;
-      overflow: auto;
-      max-height: 240px;
-      font-size: 0.85rem;
-    }
-  </style>
-</head>
-<body>
-  <header>
-    <h1>Nexus Sonar</h1>
-    <span id="regime-badge" class="badge STALE">STALE</span>
-  </header>
+<!-- Bloc à insérer juste après la section "Journaux récents" dans sonar-corrige/dashboard.html -->
+<section id="eclosions-panel" class="card" style="margin-top:16px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+    <h2 style="margin:0;">Radar Éclosions (Multi-actifs)</h2>
+    <span id="eclosion-leader-badge" class="badge">EN ATTENTE</span>
+  </div>
+  <p id="eclosion-leader-meta" style="margin:8px 0 12px;opacity:0.85;">
+    Aucune donnée d'éclosion reçue.
+  </p>
+  <div style="overflow-x:auto;">
+    <table style="width:100%;border-collapse:collapse;font-size:14px;">
+      <thead>
+        <tr>
+          <th style="text-align:left;padding:6px;">Actif</th>
+          <th style="text-align:left;padding:6px;">Phase</th>
+          <th style="text-align:right;padding:6px;">Vol Ratio</th>
+          <th style="text-align:right;padding:6px;">Range %</th>
+          <th style="text-align:right;padding:6px;">Score</th>
+          <th style="text-align:left;padding:6px;">Risque</th>
+        </tr>
+      </thead>
+      <tbody id="eclosions-tbody">
+        <tr><td colspan="6" style="padding:8px;opacity:0.7;">Chargement...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
 
-  <section class="grid">
-    <div class="card"><div class="label">Statut scan</div><div id="scan-status" class="value">Initialisation...</div></div>
-    <div class="card"><div class="label">Score normalisé</div><div id="score" class="value">0.0000</div></div>
-    <div class="card"><div class="label">Fraîcheur (age_sec)</div><div id="age-sec" class="value">-</div></div>
-    <div class="card"><div class="label">Actif / Horizon</div><div id="pair" class="value">-</div></div>
-  </section>
+<script>
+(function () {
+  function renderEclosions(data) {
+    const tbody = document.getElementById("eclosions-tbody");
+    const badge = document.getElementById("eclosion-leader-badge");
+    const meta = document.getElementById("eclosion-leader-meta");
+    if (!tbody || !badge || !meta) return;
 
-  <svg id="chart" viewBox="0 0 800 240" preserveAspectRatio="none" aria-label="Courbe de marché">
-    <polyline id="chart-line" fill="none" stroke="#38bdf8" stroke-width="2.5" points="" />
-  </svg>
+    const leader = data && typeof data.eclosion === "object" ? data.eclosion : null;
+    const rows = Array.isArray(data && data.eclosions) ? data.eclosions : [];
 
-  <h3>Journaux récents</h3>
-  <pre id="logs">En attente de télémétrie...</pre>
-
-  <script>
-    const ALLOWED_REGIMES = new Set(["HAUSSIER", "BAISSIER", "NEUTRE", "STALE", "INVALID"]);
-    const FETCH_TIMEOUT_MS = 8000;
-    let inFlight = false;
-
-    function normalizeRegime(raw) {
-      const candidate = typeof raw === "string" ? raw.trim().toUpperCase() : "";
-      return ALLOWED_REGIMES.has(candidate) ? candidate : "STALE";
+    if (leader && leader.symbol) {
+      badge.textContent = String(leader.phase || "ACTIF");
+      meta.textContent =
+        "Leader : " + leader.symbol +
+        " (" + (leader.timeframe || "15m") + ")" +
+        " — vol_ratio=" + (leader.vol_ratio ?? "-") + "x" +
+        ", range=" + (leader.range_pct ?? "-") + "%" +
+        ", score=" + (leader.score_eclosion ?? "-");
+    } else {
+      badge.textContent = "NEUTRE";
+      meta.textContent = "Aucune donnée d'éclosion reçue.";
     }
 
-    function setBadge(regime) {
-      const badge = document.getElementById("regime-badge");
-      const safeRegime = normalizeRegime(regime);
-      badge.textContent = safeRegime;
-      badge.className = `badge ${safeRegime}`;
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="6" style="padding:8px;opacity:0.7;">Aucune paire dans eclosions (vérifier SONAR_SYMBOLS et /api/etat).</td></tr>';
+      return;
     }
 
-    function renderChart(points) {
-      const line = document.getElementById("chart-line");
-      if (!Array.isArray(points) || points.length < 2) {
-        line.setAttribute("points", "");
-        return;
+    tbody.innerHTML = rows.map(function (r) {
+      return (
+        "<tr>" +
+        '<td style="padding:6px;font-weight:600;">' + String(r.symbol || "-") + "</td>" +
+        '<td style="padding:6px;">' + String(r.phase || "-") + "</td>" +
+        '<td style="padding:6px;text-align:right;">' + (r.vol_ratio ?? "-") + "x</td>" +
+        '<td style="padding:6px;text-align:right;">' + (r.range_pct ?? "-") + "%</td>" +
+        '<td style="padding:6px;text-align:right;">' + (r.score_eclosion ?? "-") + "</td>" +
+        '<td style="padding:6px;">' + String(r.risk_flag || "OK") + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+  }
+
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async function (input, init) {
+    const res = await origFetch(input, init);
+    try {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      if (url.indexOf("/api/etat") !== -1) {
+        const clone = res.clone();
+        clone.json().then(renderEclosions).catch(function () {});
       }
-
-      const values = points
-        .map((p) => (p && typeof p === "object" ? Number(p.close ?? p.price ?? p.value) : Number(p)))
-        .filter((v) => Number.isFinite(v));
-
-      if (values.length < 2) {
-        line.setAttribute("points", "");
-        return;
-      }
-
-      const min = Math.min(...values);
-      const max = Math.max(...values);
-      const span = max - min;
-      const coords = values.map((v, i) => {
-        const x = (i / (values.length - 1)) * 780 + 10;
-        const norm = span > 0 ? (v - min) / span : 0.5;
-        const y = 220 - norm * 200;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      });
-      line.setAttribute("points", coords.join(" "));
-    }
-
-    async function refreshState() {
-      if (inFlight) return;
-      inFlight = true;
-
-      const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-      try {
-        const res = await fetch("/api/etat", {
-          cache: "no-store",
-          signal: controller.signal,
-        });
-        if (!res.ok) {
-          setBadge("STALE");
-          return;
-        }
-
-        const data = await res.json();
-        const snap = data && typeof data.snapshot === "object" && data.snapshot !== null ? data.snapshot : {};
-        const regime = normalizeRegime(snap.regime);
-
-        setBadge(regime);
-
-        document.getElementById("scan-status").textContent =
-          typeof data.scan_status === "string" && data.scan_status.trim() ? data.scan_status : "Inconnu";
-        document.getElementById("score").textContent =
-          typeof snap.score === "number" && Number.isFinite(snap.score) ? snap.score.toFixed(4) : "0.0000";
-        document.getElementById("age-sec").textContent =
-          typeof snap.age_sec === "number" && Number.isFinite(snap.age_sec) && snap.age_sec >= 0
-            ? `${Math.round(snap.age_sec)}s`
-            : "STALE";
-        document.getElementById("pair").textContent =
-          snap.symbol && snap.timeframe ? `${String(snap.symbol)} (${String(snap.timeframe)})` : "-";
-        document.getElementById("logs").textContent =
-          Array.isArray(data.logs) && data.logs.length ? data.logs.map(String).join("\n") : "Aucun log";
-
-        renderChart(Array.isArray(data.marche) ? data.marche : []);
-      } catch (_err) {
-        setBadge("STALE");
-      } finally {
-        window.clearTimeout(timeoutId);
-        inFlight = false;
-      }
-    }
-
-    refreshState();
-    window.setInterval(refreshState, 5000);
-  </script>
-</body>
-</html>
+    } catch (_) {}
+    return res;
+  };
+})();
+</script>
