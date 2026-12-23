@@ -44,7 +44,7 @@ def make_candles(
         {
             "open": c_prev,
             "high": max(c_prev, c_last) * 1.003,
-            "low": min(c_prev, c_last) * 1.003,
+            "low": min(c_prev, c_last) * 0.997,
             "close": c_last,
             "volume": 100.0 * vol_spike,
         }
@@ -62,7 +62,7 @@ def simulate_major(
     calm_score_cap: float = 35.0,
 ) -> dict:
     if len(candles) < 3:
-        return {"major_alert": "NONE", "vol_ratio": 0.0, "score_global": 0.0}
+        return {"major_alert": "NONE", "vol_ratio": 0.0, "range_pct": 0.0, "score_global": 0.0}
 
     closes = [float(c["close"]) for c in candles]
     highs = [float(c["high"]) for c in candles]
@@ -70,7 +70,7 @@ def simulate_major(
     vols = [float(c["volume"]) for c in candles]
 
     if closes[-2] == 0.0 or closes[-3] == 0.0:
-        return {"major_alert": "NONE", "vol_ratio": 0.0, "score_global": 0.0}
+        return {"major_alert": "NONE", "vol_ratio": 0.0, "range_pct": 0.0, "score_global": 0.0}
 
     delta_pct = (closes[-1] - closes[-2]) / closes[-2] * 100.0
     prev_delta_pct = (closes[-2] - closes[-3]) / closes[-3] * 100.0
@@ -142,9 +142,27 @@ def check_cooldown(state: dict[str, float], sym: str, mtype: str, ts: float, cd:
 
 if __name__ == "__main__":
     now = time.time()
-    ok_up = simulate_major("BTCUSDT", make_candles("up"), [{"symbols": ["BTCUSDT"], "sentiment": 0.4, "risk": "OK", "published_ts": now - 300}], 0.2, now)
-    ok_down = simulate_major("BTCUSDT", make_candles("down"), [{"symbols": ["GLOBAL"], "sentiment": -0.2, "risk": "OK", "published_ts": now - 300}], -0.2, now)
-    veto = simulate_major("BTCUSDT", make_candles("up"), [{"symbols": ["BTCUSDT"], "sentiment": -0.8, "risk": "NEWS_CRITICAL", "published_ts": now - 300}], -0.5, now)
+    ok_up = simulate_major(
+        "BTCUSDT",
+        make_candles("up"),
+        [{"symbols": ["BTCUSDT"], "sentiment": 0.4, "risk": "OK", "published_ts": now - 300}],
+        0.2,
+        now,
+    )
+    ok_down = simulate_major(
+        "BTCUSDT",
+        make_candles("down"),
+        [{"symbols": ["GLOBAL"], "sentiment": -0.2, "risk": "OK", "published_ts": now - 300}],
+        -0.2,
+        now,
+    )
+    veto = simulate_major(
+        "BTCUSDT",
+        make_candles("up"),
+        [{"symbols": ["BTCUSDT"], "sentiment": -0.8, "risk": "NEWS_CRITICAL", "published_ts": now - 300}],
+        -0.5,
+        now,
+    )
     calm = simulate_major("BTCUSDT", make_candles(calm=True), [], 0.0, now)
 
     cd_state: dict[str, float] = {}
