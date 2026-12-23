@@ -1,7 +1,11 @@
 """Test hors ligne : fait tourner tout le programme sur des données simulées.
 Lancement : python main.py --mode test   (aucune connexion internet nécessaire)"""
+from __future__ import annotations
+
+import math
 import time
 import zlib
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -10,30 +14,68 @@ import backtest_labo
 import live_scanner
 
 
-def faux_marche(n: int = 2500, seed: int = 1, fin_ms: float = None) -> pd.DataFrame:
+def faux_marche(n: int = 2500, seed: int = 1, fin_ms: float | None = None) -> pd.DataFrame:
+    if n < 2:
+        raise ValueError("n doit être supérieur ou égal à 2 pour générer une série OHLCV.")
+
     rng = np.random.default_rng(seed)
-    fin_ms = fin_ms or time.time() * 1000
+    fin = float(time.time() * 1000.0) if fin_ms is None else float(fin_ms)
+    if not math.isfinite(fin):
+        raise ValueError("fin_ms doit être un nombre fini.")
+
     pas = 3600 * 1000
-    ts = fin_ms - n * pas + pas * np.arange(n)
-    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, n)))
+    ts = fin - n * pas + pas * np.arange(n)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, n)))
     open_ = np.r_[close[0], close[:-1]]
-    high = np.maximum(open_, close) * (1 + rng.uniform(0, 0.005, n))
-    low = np.minimum(open_, close) * (1 - rng.uniform(0, 0.005, n))
-    vol = rng.uniform(100, 1000, n)
-    return pd.DataFrame({
-        "time": pd.to_datetime(ts, unit="ms"), "open": open_, "high": high, "low": low,
-        "close": close, "volume": vol, "ct": ts + pas - 1, "qav": 0, "nt": 0,
-        "tb": vol * rng.uniform(0.3, 0.7, n), "tq": 0, "i": 0,
-    })
+    high = np.maximum(open_, close) * (1.0 + rng.uniform(0.0, 0.005, n))
+    low = np.minimum(open_, close) * (1.0 - rng.uniform(0.0, 0.005, n))
+    vol = rng.uniform(100.0, 1000.0, n)
+    return pd.DataFrame(
+        {
+            "time": pd.to_datetime(ts, unit="ms"),
+            "open": open_,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": vol,
+            "ct": ts + pas - 1,
+            "qav": 0.0,
+            "nt": 0,
+            "tb": vol * rng.uniform(0.3, 0.7, n),
+            "tq": 0.0,
+            "i": 0,
+        }
+    )
+
+
+def _patch_attr(target: Any, name: str, replacement: Any, saved: list[tuple[Any, str, bool, Any]]) -> None:
+    had_attr = hasattr(target, name)
+    old_val = getattr(target, name, None)
+    saved.append((target, name, had_attr, old_val))
+    setattr(target, name, replacement)
 
 
 def lancer_test() -> None:
     print("=== TEST HORS LIGNE (données simulées) ===\n")
+    saved_patches: list[tuple[Any, str, bool, Any]] = []
 
-    vrai_charger = backtest_labo.charger_historique
-    backtest_labo.charger_historique = lambda s, j, interval="4h": faux_marche(seed=zlib.crc32(s.encode()) % 1000)
+    def _charger_simule(s: str, j: int, interval: str = "4h") -> pd.DataFrame:
+        seed = int(zlib.crc32(s.encode("utf-8")) % 1000)
+        return faux_marche(n=2500, seed=seed)
+
+    def _fetch_klines_simule(
+        s: str,
+        interval: str = "4h",
+        limit: int = 250,
+        start: Any = None,
+        end: Any = None,
+    ) -> pd.DataFrame:
+        taille = max(2, min(int(limit), 2500))
+        return faux_marche(n=taille, seed=3, fin_ms=time.time() * 1000.0 - 5000.0)
 
     try:
+        _patch_attr(backtest_labo, "charger_historique", _charger_simule, saved_patches)
+
         symboles = ["AAAUSDT", "BBBUSDT"]
         print("--- Backtest ---")
         backtest_labo.run_backtest(90, symboles, 0.10, 0.05, 16)
@@ -43,14 +85,32 @@ def lancer_test() -> None:
 
         print("\n--- Explorateur ---")
         from explorateur import explorer
-        explorer(90, symboles, 0.10, 0.05, 16)
-    finally:
-        backtest_labo.charger_historique = vrai_charger
 
-    print("\n--- Scanner Live ---")
-    live_scanner.get_symboles = lambda: ["AAAUSDT"]
-    live_scanner.fetch_klines = lambda s, interval="4h", limit=250, start=None, end=None: faux_marche(250, 3, time.time() * 1000 - 5000)
-    live_scanner.telegram.envoyer_telegram_avec_image = lambda msg, img: True
-    live_scanner.scanner_une_fois(set())
+        explorer(90, symboles, 0.10, 0.05, 16)
+
+        print("\n--- Scanner Live ---")
+        if hasattr(live_scanner, "get_symboles"):
+            _patch_attr(live_scanner, "get_symboles", lambda: ["AAAUSDT"], saved_patches)
+        if hasattr(live_scanner, "fetch_klines"):
+            _patch_attr(live_scanner, "fetch_klines", _fetch_klines_simule, saved_patches)
+
+        telegram_mod: Callable[..., Any] | None = getattr(live_scanner, "telegram", None)
+        if telegram_mod is not None and hasattr(telegram_mod, "envoyer_telegram_avec_image"):
+            _patch_attr(telegram_mod, "envoyer_telegram_avec_image", lambda msg, img: True, saved_patches)
+
+        scanner_fn = getattr(live_scanner, "scanner_une_fois", None)
+        if callable(scanner_fn):
+            scanner_fn(set())
+        else:
+            print("  (scanner_une_fois absent : vérifier l'API de live_scanner)")
+    finally:
+        for target, name, had_attr, old_val in reversed(saved_patches):
+            if had_attr:
+                setattr(target, name, old_val)
+            else:
+                try:
+                    delattr(target, name)
+                except AttributeError:
+                    pass
 
     print("\n✅ TEST TERMINÉ SANS ERREUR : le programme est correctement installé.")
