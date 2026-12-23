@@ -86,7 +86,7 @@ def build_snapshot(
     sym = str(symbol or "N/A").strip() or "N/A"
     tf = str(timeframe or "N/A").strip() or "N/A"
 
-    if fetched_at is None:
+    if not isinstance(fetched_at, datetime):
         return asdict(
             SonarSnapshot(
                 symbol=sym,
@@ -96,7 +96,7 @@ def build_snapshot(
                 updated_at=now.isoformat(),
                 age_sec=-1.0,
                 source_ok=False,
-                reason="Horodatage absent",
+                reason="Horodatage absent ou invalide",
             )
         )
 
@@ -195,6 +195,14 @@ class LiveScanner:
         with self._lifecycle_lock:
             return self._thread is not None and self._thread.is_alive()
 
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "consecutive_errors": self._consecutive_errors,
+                "last_ok_at": self._last_ok_at,
+                "running": self.is_running(),
+            }
+
     def run_once(self) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         series: list[dict[str, Any]] = []
@@ -288,13 +296,14 @@ class LiveScanner:
             self._thread = thread
 
     def stop(self, timeout: float = 5.0) -> None:
+        safe_timeout = max(0.0, float(timeout)) if _is_finite_number(timeout) else 5.0
         with self._lifecycle_lock:
             self._stop_event.set()
             thread = self._thread
             if thread is None:
                 return
-            thread.join(timeout=timeout)
+            thread.join(timeout=safe_timeout)
             if thread.is_alive():
-                logger.warning("Le thread LiveScanner n'a pas termine dans le delai imparti (%.1fs).", timeout)
+                logger.warning("Le thread LiveScanner n'a pas termine dans le delai imparti (%.1fs).", safe_timeout)
             else:
                 self._thread = None
