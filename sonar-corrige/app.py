@@ -14,7 +14,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, jsonify, send_from_directory
+from flask import Flask, Response, jsonify, send_from_directory
 
 BASE_DIR = Path(__file__).resolve().parent
 DASHBOARD_FILE = BASE_DIR / "dashboard.html"
@@ -58,7 +58,7 @@ NEWS_FEEDS = [
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/537.15",
     "nexus-sonar-rss/1.2 (+https://mon-sonar-1.onrender.com)",
 ]
 
@@ -332,7 +332,7 @@ def fetch_news_bundle(force: bool = False) -> tuple[list[dict[str, Any]], float,
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 body = resp.read()
             parsed = _parse_feed_xml(body, feed_url)
             sources_ok += 1
@@ -509,7 +509,6 @@ def analyze_symbol(
     elif vol_ratio >= SONAR_VOL_RATIO_MIN * 0.8 and range_ok:
         phase = "PRE_ECLOSION"
 
-    # Qualification Avertissement Majeur (anti-FOMO, multi-critères)
     two_candle_up = delta_pct >= MAJOR_DELTA_MIN_PCT and prev_delta_pct > 0.0
     two_candle_down = delta_pct <= -MAJOR_DELTA_MIN_PCT and prev_delta_pct < 0.0
     breakout_up = last_close > breakout_high
@@ -756,6 +755,11 @@ def ensure_background_scanner() -> None:
 
 
 app = Flask(__name__, static_folder=str(BASE_DIR))
+
+
+@app.route("/favicon.ico", methods=["GET", "HEAD"])
+def favicon() -> Response:
+    return Response(status=204)
 
 
 @app.route("/", methods=["GET", "HEAD"])
