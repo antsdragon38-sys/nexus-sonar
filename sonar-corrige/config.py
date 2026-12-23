@@ -22,7 +22,13 @@ def _parse_str_env(name: str, default: str, allowed: Tuple[str, ...] | None = No
     if not value:
         return default
     if allowed is not None and value not in allowed:
-        logger.warning("Valeur invalide pour %s=%r (attendu %s), repli sur %r", name, value, allowed, default)
+        logger.warning(
+            "Valeur invalide pour %s=%r (attendu %s), repli sur %r",
+            name,
+            value,
+            allowed,
+            default,
+        )
         return default
     return value
 
@@ -76,6 +82,18 @@ def _parse_float_env(
     return value
 
 
+def _parse_symbols_env(name: str, fallback: List[str]) -> List[str]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return list(dict.fromkeys(fallback))
+    cleaned: List[str] = []
+    for part in raw.split(","):
+        sym = "".join(ch for ch in part.upper().strip() if ch.isalnum())
+        if sym and sym not in cleaned:
+            cleaned.append(sym)
+    return cleaned if cleaned else list(dict.fromkeys(fallback))
+
+
 TIMEFRAME_SECONDS: Dict[str, int] = {
     "1m": 60,
     "5m": 300,
@@ -90,22 +108,35 @@ BOUGIE_SECONDES: int = TIMEFRAME_SECONDS[TIMEFRAME]
 
 NB_TOP: int = _parse_int_env("NB_TOP", 50, min_value=1, max_value=500)
 VOLUME_MIN_USDT: float = _parse_float_env("VOLUME_MIN_USDT", 10_000_000.0, min_value=0.0)
-VIP_WATCHLIST: List[str] = [
-    "BTCUSDT",
-    "ETHUSDT",
-    "ALGOUSDT",
-    "NEARUSDT",
-    "ZECUSDT",
-    "SOLUSDT",
-    "XRPUSDT",
-]
-SYMBOLES_DEFAUT: List[str] = VIP_WATCHLIST + [
-    "BNBUSDT",
-    "ADAUSDT",
-    "DOGEUSDT",
-    "AVAXUSDT",
-    "LINKUSDT",
-]
+
+VIP_WATCHLIST: List[str] = list(
+    dict.fromkeys(
+        [
+            "BTCUSDT",
+            "ETHUSDT",
+            "ALGOUSDT",
+            "NEARUSDT",
+            "ZECUSDT",
+            "SOLUSDT",
+            "XRPUSDT",
+        ]
+    )
+)
+
+_FALLBACK_SYMBOLES_DEFAUT: List[str] = list(
+    dict.fromkeys(
+        VIP_WATCHLIST
+        + [
+            "BNBUSDT",
+            "ADAUSDT",
+            "DOGEUSDT",
+            "AVAXUSDT",
+            "LINKUSDT",
+        ]
+    )
+)
+SYMBOLES_DEFAUT: List[str] = _parse_symbols_env("SYMBOLES_DEFAUT", _FALLBACK_SYMBOLES_DEFAUT)
+
 SUFFIXES_EXCLUS: Tuple[str, ...] = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
 STABLES: Set[str] = {
     "USDC",
@@ -141,7 +172,9 @@ DUREE_MAX_BOUGIES: int = _parse_int_env("DUREE_MAX_BOUGIES", 12, min_value=1)
 PAUSE_SCAN_SECONDES: int = _parse_int_env("PAUSE_SCAN_SECONDES", 300, min_value=5)
 
 # Univers scanné : "volume" (les plus liquides, par défaut) ou "hausse" (plus fortes hausses du jour)
-CLASSEMENT_UNIVERS: str = _parse_str_env("CLASSEMENT_UNIVERS", "volume", allowed=("volume", "hausse"))
+CLASSEMENT_UNIVERS: str = _parse_str_env(
+    "CLASSEMENT_UNIVERS", "volume", allowed=("volume", "hausse")
+)
 
 # Produits qui ne sont pas de vraies cryptos (actions tokenisées, or, stablecoin) : exclus du scan
 EXCLUS_BASES: Set[str] = {
@@ -168,7 +201,9 @@ MAX_STOP_DIST_PCT: float = _parse_float_env("MAX_STOP_DIST_PCT", 8.0, min_value=
 
 TELEGRAM_TOKEN: str = os.environ.get("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID: str = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-BASE_URL: str = _parse_str_env("BINANCE_URL", "https://api.binance.com")
-BASE_URL_SECOURS: str = _parse_str_env("BINANCE_BACKUP_URL", "https://data-api.binance.vision")
-FAPI_URL: str = _parse_str_env("BINANCE_FAPI_URL", "https://fapi.binance.com")
+BASE_URL: str = _parse_str_env("BINANCE_URL", "https://data-api.binance.vision").rstrip("/")
+BASE_URL_SECOURS: str = _parse_str_env(
+    "BINANCE_BACKUP_URL", "https://data-api.binance.vision"
+).rstrip("/")
+FAPI_URL: str = _parse_str_env("BINANCE_FAPI_URL", "https://fapi.binance.com").rstrip("/")
 TIMEOUT: int = _parse_int_env("BINANCE_TIMEOUT", 10, min_value=1, max_value=120)
