@@ -9,6 +9,7 @@ import csv
 import math
 import os
 import tempfile
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
 
 import numpy as np
@@ -20,6 +21,8 @@ from data_client import ajouter_indicateurs
 
 INTERVALLES = ["1h", "4h"]
 SORTIES = [(1.0, 1.5), (1.5, 2.5), (2.0, 2.0)]  # (stop, objectif) en multiples d'ATR
+MIN_TRADES_REGLAGE = 30
+MIN_TRADES_CONTROLE = 30
 
 CSV_FIELDNAMES = [
     "intervalle",
@@ -110,9 +113,10 @@ def _charger(symboles: List[str], jours: int, interval: str) -> Dict[str, pd.Dat
                 print(f"  {s} ignoré ({n_len} bougies)")
                 continue
             df = ajouter_indicateurs(df)
-            if df.empty or not REQUIRED_INDICATOR_COLS.issubset(df.columns):
+            if df is None or df.empty or not REQUIRED_INDICATOR_COLS.issubset(df.columns):
                 print(f"  {s} ignoré (indicateurs incomplets)")
                 continue
+            df = df.copy()
             df["symbole"] = s
             out[s] = df
         except Exception as exc:
@@ -133,11 +137,16 @@ def _decouper(
     chevauchements = 0
 
     for t in trades:
+        if not isinstance(t, dict):
+            continue
         date_val = t.get("date")
         if date_val is None or pd.isna(date_val):
             continue
-        ts = pd.Timestamp(date_val)
-        rend = float(t.get("rendement", float("nan")))
+        try:
+            ts = pd.Timestamp(date_val)
+            rend = float(t.get("rendement", float("nan")))
+        except (TypeError, ValueError):
+            continue
         if not math.isfinite(rend):
             continue
         if ts < coupe:
@@ -163,7 +172,6 @@ def _safe_stat(res: Any, key: str, default: float = float("nan")) -> float:
 def _one_sided_p_value_approx(t_stat: float) -> float:
     if not math.isfinite(t_stat):
         return 1.0
-    # Approximation normale unilatérale via erf
     return 0.5 * (1.0 - math.erf(t_stat / math.sqrt(2.0)))
 
 
@@ -188,14 +196,16 @@ def _apply_bh_fdr(lignes: List[Dict[str, Any]], alpha: float = 0.10) -> None:
 
 
 def _write_csv_atomic(path: str, fieldnames: List[str], lignes: List[Dict[str, Any]]) -> None:
-    dossier = os.path.dirname(os.path.abspath(path)) or "."
+    abs_path = os.path.abspath(path)
+    dossier = os.path.dirname(abs_path) or "."
+    os.makedirs(dossier, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".explorateur_", suffix=".csv", dir=dossier)
     try:
         with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(lignes)
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, abs_path)
     except Exception:
         if os.path.exists(tmp_path):
             try:
@@ -205,8 +215,15 @@ def _write_csv_atomic(path: str, fieldnames: List[str], lignes: List[Dict[str, A
         raise
 
 
-def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float, duree: int) -> None:
-    frais, glis = frais_pct / 100.0, glis_pct / 100.0
+def explorer(
+    jours: int,
+    symboles: List[str],
+    frais_pct: float,
+    glis_pct: float,
+    duree: int,
+    output_csv: str | Path = "explorateur_resultats.csv",
+) -> None:
+    frais, glis = float(frais_pct) / 100.0, float(glis_pct) / 100.0
     lignes: List[Dict[str, Any]] = []
     nb_tests = 0
     total_chevauchements = 0
@@ -235,7 +252,6 @@ def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float,
                 high = n - 1
                 if high <= low:
                     continue
-                # Échantillonnage proportionnel borné par actif pour éviter la sur-pondération
                 taille_tirage = min(300, max(50, n // 4))
                 for direction in ("LONG", "SHORT"):
                     ids = sorted(int(i) for i in rng.integers(low, high, size=taille_tirage))
@@ -270,7 +286,8 @@ def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float,
                 p_val = _one_sided_p_value_approx(t_ctrl)
 
                 retenue_brute = bool(
-                    len(apres) >= 30
+                    len(avant) >= MIN_TRADES_REGLAGE
+                    and len(apres) >= MIN_TRADES_CONTROLE
                     and math.isfinite(moy_reg)
                     and math.isfinite(moy_ctrl)
                     and math.isfinite(t_ctrl)
@@ -305,7 +322,13 @@ def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float,
 
     _apply_bh_fdr(lignes, alpha=0.10)
 
-    lignes.sort(key=lambda r: (-9e9 if not math.isfinite(r["t_controle"]) else r["t_controle"]), reverse=True)
+    lignes.sort(
+        key=lambda r: (
+            math.isfinite(r["t_controle"]),
+            r["t_controle"] if math.isfinite(r["t_controle"]) else float("-inf"),
+        ),
+        reverse=True,
+    )
     print(f"\n===== EXPLORATEUR : {nb_tests} variantes testées ({jours} j), classées sur la période de CONTRÔLE =====")
     if total_chevauchements > 0:
         print(f"⚠️  {total_chevauchements} trade(s) de réglage chevauchent la frontière de contrôle (horizon={duree} bougies).")
@@ -340,5 +363,6 @@ def explorer(jours: int, symboles: List[str], frais_pct: float, glis_pct: float,
             "relance dans quelques semaines avec de NOUVELLES données avant de t'y fier."
         )
 
-    _write_csv_atomic("explorateur_resultats.csv", CSV_FIELDNAMES, lignes)
-    print("Export : explorateur_resultats.csv")
+    out_str = str(output_csv)
+    _write_csv_atomic(out_str, CSV_FIELDNAMES, lignes)
+    print(f"Export : {out_str}")
