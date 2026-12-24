@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import sys
 import threading
 import time
 import traceback as _tb
@@ -27,6 +28,7 @@ _SCANNER_MODE: str = "none"
 _SCANNER_ERROR: str | None = None
 _STORE_LOCK = threading.Lock()
 _STORE_INSTANCE: SonarStore | None = None
+_LAST_RECORDED_CYCLE: int = -1
 
 
 def _parse_csv_env(name: str, default: str) -> list[str]:
@@ -56,7 +58,8 @@ def _get_store() -> SonarStore | None:
             return _STORE_INSTANCE
         try:
             _STORE_INSTANCE = SonarStore(os.getenv("SONAR_DB_PATH"))
-        except OSError:
+        except OSError as exc:
+            print(f"[store] init error: {exc}", file=sys.stderr)
             return None
         return _STORE_INSTANCE
 
@@ -103,15 +106,16 @@ def _fetch_live_metrics() -> tuple[str, str, float | None, float | None, list[di
 
 
 def _sync_etat_from_rotation(etat_rot: dict[str, Any]) -> None:
+    last_ok = etat_rot.get("last_ok_at")
     ETAT.clear()
     ETAT.update(etat_rot)
-    last_ok = etat_rot.get("last_ok_at")
     if isinstance(last_ok, str) and last_ok:
         ETAT["last_ok_at"] = last_ok
     ETAT["last_scan_ts"] = time.time()
 
 
 def _enrich_and_persist_payload(payload: dict[str, Any], scanner_mode: str) -> dict[str, Any]:
+    global _LAST_RECORDED_CYCLE
     cfg = _get_sonar_config()
     enriched_payload = dict(payload)
 
@@ -130,18 +134,17 @@ def _enrich_and_persist_payload(payload: dict[str, Any], scanner_mode: str) -> d
     enriched_payload["eclosions"] = evaluated_rows
     enriched_payload["pepites"] = pepites
     enriched_payload["conviction_threshold"] = cfg.conviction_threshold
+    enriched_payload["min_vol_ratio"] = cfg.min_vol_ratio
 
+    # Ne pas ré-évaluer `snapshot` avec `evaluate_candidate` (il ne porte pas close/vol_ratio/atr_pct)
     snap = enriched_payload.get("snapshot")
-    if isinstance(snap, dict) and snap.get("symbol"):
-        try:
-            snap_eval = evaluate_candidate(snap, cfg)
-            snap_eval["regime"] = snap.get("regime", enriched_payload.get("regime"))
-            snap_eval["score"] = snap.get("score", snap_eval.get("score_global"))
-            snap_eval["timeframe"] = snap.get("timeframe", os.getenv("SONAR_INTERVAL", "4h"))
-            snap_eval["age_sec"] = snap.get("age_sec", enriched_payload.get("age_sec"))
-            enriched_payload["snapshot"] = snap_eval
-        except ValueError:
-            pass
+    if isinstance(snap, dict):
+        snap_copy = dict(snap)
+        snap_copy.setdefault("timeframe", os.getenv("SONAR_INTERVAL", "4h"))
+        snap_copy.setdefault("age_sec", enriched_payload.get("age_sec"))
+        snap_copy["conviction_threshold"] = cfg.conviction_threshold
+        snap_copy["scanner_mode"] = scanner_mode
+        enriched_payload["snapshot"] = snap_copy
 
     stats = dict(enriched_payload.get("scanner_stats") or {})
     store = _get_store()
@@ -150,21 +153,22 @@ def _enrich_and_persist_payload(payload: dict[str, Any], scanner_mode: str) -> d
             store_stats = store.stats()
             stats.update(store_stats)
             cycle_num = int(stats.get("cycles") or 0)
-            last_recorded = getattr(_enrich_and_persist_payload, "_last_cycle_num", -1)
-            if cycle_num > 0 and cycle_num != last_recorded:
-                duration_ms = float(stats.get("last_cycle_ms") or stats.get("avg_cycle_ms") or 0.0)
-                store.record_cycle(
-                    cycle_num=cycle_num,
-                    duration_ms=duration_ms,
-                    cached_symbols=int(stats.get("cached_symbols") or 0),
-                    universe_size=int(stats.get("universe_size") or 0),
-                    pepites=pepites,
-                    error_text=str(enriched_payload.get("last_error") or ""),
-                )
-                _enrich_and_persist_payload._last_cycle_num = cycle_num
-                stats.update(store.stats())
-        except Exception:
-            pass
+            with _STORE_LOCK:
+                should_record = cycle_num > 0 and cycle_num != _LAST_RECORDED_CYCLE
+                if should_record:
+                    duration_ms = float(stats.get("last_cycle_ms") or stats.get("avg_cycle_ms") or 0.0)
+                    store.record_cycle(
+                        cycle_num=cycle_num,
+                        duration_ms=duration_ms,
+                        cached_symbols=int(stats.get("cached_symbols") or 0),
+                        universe_size=int(stats.get("universe_size") or 0),
+                        pepites=pepites,
+                        error_text=str(enriched_payload.get("last_error") or ""),
+                    )
+                    _LAST_RECORDED_CYCLE = cycle_num
+            stats.update(store.stats())
+        except Exception as exc:
+            print(f"[store] record_cycle error: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     enriched_payload["scanner_stats"] = stats
     enriched_payload["scanner_mode"] = scanner_mode
@@ -176,7 +180,7 @@ def _start_rotation_scanner() -> Any:
     scanner_cls = getattr(sr_mod, "RotationScanner")
     scanner = scanner_cls(
         interval=os.getenv("SONAR_INTERVAL", "4h"),
-        limit=int(os.getenv("SONAR_LIMIT", "100")),
+        limit=int(os.getenv("SONAR_LIMIT", "220")),
         batch_size=int(os.getenv("SONAR_BATCH_SIZE", "5")),
         cycle_sleep_sec=float(os.getenv("SONAR_CYCLE_SLEEP_SEC", "20")),
         conviction_threshold=float(os.getenv("SONAR_CONVICTION_THRESHOLD", "0.55")),
@@ -416,8 +420,8 @@ def healthz() -> tuple[Response, int]:
     if store is not None:
         try:
             payload["store"] = store.stats()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[store] healthz stats error: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     return (jsonify(payload), 200)
 
@@ -432,4 +436,3 @@ __all__ = [
     "index",
     "resolve_dashboard_path",
 ]
-
