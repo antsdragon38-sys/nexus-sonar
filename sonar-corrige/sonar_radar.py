@@ -79,6 +79,9 @@ def _rsi(closes: list[float], period: int = 14) -> list[float | None]:
 
 
 def compute_indicators(raw_klines: list[list[Any]]) -> list[dict[str, Any]]:
+    if not isinstance(raw_klines, list):
+        return []
+
     candles: list[dict[str, Any]] = []
     closes: list[float] = []
     highs: list[float] = []
@@ -331,6 +334,8 @@ class RotationScanner:
     _last_ok_at: str | None = None
     _last_error: str | None = None
     _scan_status: str = "INIT"
+    _last_cycle_ms: float = 0.0
+    _total_cycle_ms: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.universe:
@@ -359,6 +364,7 @@ class RotationScanner:
             self._logs = self._logs[-120:]
 
     def run_once(self) -> None:
+        started_at = time.perf_counter()
         with self._lock:
             universe = list(self.universe)
             pinned = list(self.pinned_symbols)
@@ -392,11 +398,14 @@ class RotationScanner:
                 with self._lock:
                     self._last_error = str(exc)
 
+        duration_ms = round((time.perf_counter() - started_at) * 1000.0, 1)
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             batch_total = max(1, math.ceil(len(universe) / max(1, self.batch_size)))
             self._batch_index = (start_idx + len(batch)) % max(1, len(universe))
             self._cycles += 1
+            self._last_cycle_ms = duration_ms
+            self._total_cycle_ms += duration_ms
             if cycle_ok > 0:
                 self._consecutive_errors = 0
                 self._last_ok_at = now_iso
@@ -469,6 +478,7 @@ class RotationScanner:
             batch_idx = self._batch_index // max(1, self.batch_size)
             regime = top_score.get("phase", "NEUTRE")
             score_val = _to_float(top_score.get("score_global")) or 0.0
+            avg_cycle_ms = round(self._total_cycle_ms / self._cycles, 1) if self._cycles > 0 else 0.0
 
             return {
                 "status": "ok" if self._consecutive_errors == 0 else "degraded",
@@ -482,6 +492,8 @@ class RotationScanner:
                     "cycles": self._cycles,
                     "cached_symbols": len(self._candles_by_symbol),
                     "universe_size": len(self.universe),
+                    "last_cycle_ms": self._last_cycle_ms,
+                    "avg_cycle_ms": avg_cycle_ms,
                 },
                 "rotation": {
                     "last_batch_index": batch_idx,
@@ -491,7 +503,7 @@ class RotationScanner:
                 },
                 "snapshot": {
                     "symbol": sym,
-                    "timeframe": "BULL" if (candles and (candles[-1].get("close") or 0) >= (candles[-1].get("ema21") or 0)) else "BEAR",
+                    "timeframe": self.interval,
                     "regime": regime,
                     "score": score_val,
                     "reason": top_score.get("reason", "En attente"),
