@@ -133,10 +133,11 @@ def compute_indicators(raw_klines: list[list[Any]]) -> list[dict[str, Any]]:
     if not candles:
         return []
 
+    n = len(closes)
     ema9 = _ema(closes, 9)
     ema21 = _ema(closes, 21)
     ema50 = _ema(closes, 50)
-    ema200 = _ema(closes, 200)
+    ema200 = _ema(closes, 200) if n >= 200 else [None] * n
     ema12 = _ema(closes, 12)
     ema26 = _ema(closes, 26)
     macd_line = [a - b for a, b in zip(ema12, ema26)]
@@ -145,10 +146,11 @@ def compute_indicators(raw_klines: list[list[Any]]) -> list[dict[str, Any]]:
 
     for idx, c in enumerate(candles):
         close_p = closes[idx]
+        e200_val = ema200[idx]
         c["ema9"] = ema9[idx]
         c["ema21"] = ema21[idx]
-        c["ema50"] = ema50[idx]
-        c["ema200"] = ema200[idx]
+        c["ema50"] = ema50[idx] if n >= 50 else None
+        c["ema200"] = e200_val
         c["macd"] = macd_line[idx]
         c["signal"] = signal_line[idx]
         c["rsi"] = rsi_vals[idx]
@@ -192,15 +194,21 @@ def compute_indicators(raw_klines: list[list[Any]]) -> list[dict[str, Any]]:
         else:
             c["chute24"] = None
 
-        c["sig_long"] = bool(close_p > ema21[idx] > ema200[idx] and (rsi_vals[idx] or 50.0) > 50.0)
-        c["sig_short"] = bool(close_p < ema21[idx] < ema200[idx] and (rsi_vals[idx] or 50.0) < 45.0)
-        c["sig_tendance"] = bool(ema21[idx] > ema50[idx] > ema200[idx])
+        rsi_cur = rsi_vals[idx] if rsi_vals[idx] is not None else 50.0
+        c["sig_long"] = bool(e200_val is not None and close_p > ema21[idx] > e200_val and rsi_cur > 50.0)
+        c["sig_short"] = bool(e200_val is not None and close_p < ema21[idx] < e200_val and rsi_cur < 45.0)
+        c["sig_tendance"] = bool(e200_val is not None and ema21[idx] > ema50[idx] and ema50[idx] > e200_val)
         c["sig_volume"] = bool((c["vol_ratio"] or 0.0) >= 1.4)
 
     return candles
 
 
-def score_eclosion(symbol: str, candles: list[dict[str, Any]], conviction_threshold: float = 0.62) -> dict[str, Any]:
+def score_eclosion(
+    symbol: str,
+    candles: list[dict[str, Any]],
+    conviction_threshold: float = 0.55,
+    low_liq_vol_ratio: float = 0.20,
+) -> dict[str, Any]:
     if len(candles) < 22:
         return {
             "symbol": symbol,
@@ -209,6 +217,7 @@ def score_eclosion(symbol: str, candles: list[dict[str, Any]], conviction_thresh
             "delta_pct": 0.0,
             "vol_ratio": None,
             "range_pct": None,
+            "atr_pct": None,
             "score_global": 0.0,
             "risk_flag": "DATA_GAP",
             "reason": "Historique insuffisant",
@@ -225,7 +234,7 @@ def score_eclosion(symbol: str, candles: list[dict[str, Any]], conviction_thresh
     delta_24h = ((close_p - base6_close) / base6_close * 100.0) if base6_close > 0 else 0.0
 
     ema21 = _to_float(last.get("ema21")) or close_p
-    ema200 = _to_float(last.get("ema200")) or close_p
+    ema200 = _to_float(last.get("ema200"))
     rsi = _to_float(last.get("rsi"))
     macd = _to_float(last.get("macd")) or 0.0
     signal = _to_float(last.get("signal")) or 0.0
@@ -237,15 +246,21 @@ def score_eclosion(symbol: str, candles: list[dict[str, Any]], conviction_thresh
     recent_lows = [_to_float(c.get("low")) for c in candles[-14:]]
     valid_h = [x for x in recent_highs if x is not None]
     valid_l = [x for x in recent_lows if x is not None]
-    range_pct = (((max(valid_h) - min(valid_l)) / min(valid_l)) * 100.0) if (valid_h and valid_l and min(valid_l) > 0) else None
+    range_pct = (
+        ((max(valid_h) - min(valid_l)) / min(valid_l)) * 100.0
+        if (valid_h and valid_l and min(valid_l) > 0)
+        else None
+    )
 
     trend_score = 0.0
     if close_p > ema21:
         trend_score += 0.45
-    if ema21 > ema200:
-        trend_score += 0.35
-    if ema200 > 0:
+    if ema200 is not None and ema200 > 0:
+        if ema21 > ema200:
+            trend_score += 0.35
         trend_score += _clamp01(((ema21 - ema200) / ema200) * 8.0 + 0.20) * 0.20
+    else:
+        trend_score += 0.25
     trend_score = _clamp01(trend_score)
 
     rsi_score = 0.5
@@ -281,7 +296,7 @@ def score_eclosion(symbol: str, candles: list[dict[str, Any]], conviction_thresh
     )
 
     risk_flag = "OK"
-    if vol_ratio is not None and vol_ratio < 0.4:
+    if vol_ratio is not None and vol_ratio < low_liq_vol_ratio:
         risk_flag = "LOW_LIQ"
     elif delta_24h > 25.0 or (rsi is not None and rsi > 82.0):
         risk_flag = "EXTENDED"
@@ -304,6 +319,7 @@ def score_eclosion(symbol: str, candles: list[dict[str, Any]], conviction_thresh
         "delta_24h_pct": round(delta_24h, 2),
         "vol_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
         "range_pct": round(range_pct, 2) if range_pct is not None else None,
+        "atr_pct": round(atr_pct, 2) if atr_pct is not None else None,
         "score_global": score_global,
         "risk_flag": risk_flag,
         "reason": reason,
@@ -313,11 +329,12 @@ def score_eclosion(symbol: str, candles: list[dict[str, Any]], conviction_thresh
 @dataclass
 class RotationScanner:
     interval: str = "4h"
-    limit: int = 100
+    limit: int = 220
     batch_size: int = 5
     cycle_sleep_sec: float = 20.0
     max_cache_symbols: int = 60
-    conviction_threshold: float = 0.62
+    conviction_threshold: float = 0.55
+    low_liq_vol_ratio: float = 0.20
     pinned_symbols: list[str] = field(default_factory=lambda: ["ADAUSDT"])
     universe: list[str] = field(default_factory=list)
 
@@ -343,6 +360,9 @@ class RotationScanner:
             parsed = [s.strip().upper() for s in raw.split(",") if s.strip()]
             self.universe = list(dict.fromkeys(parsed)) or ["ADAUSDT"]
         self.pinned_symbols = [s.strip().upper() for s in self.pinned_symbols if s.strip()]
+        env_low_liq = _to_float(os.getenv("SONAR_LOW_LIQ_VOL_RATIO"))
+        if env_low_liq is not None:
+            self.low_liq_vol_ratio = max(0.0, env_low_liq)
 
     def _fetch_klines(self, symbol: str) -> list[list[Any]]:
         query = urllib.parse.urlencode({"symbol": symbol, "interval": self.interval, "limit": self.limit})
@@ -357,7 +377,7 @@ class RotationScanner:
             raise RuntimeError(f"Unexpected klines payload for {symbol}")
         return payload
 
-    def _append_log(self, msg: str) -> None:
+    def _append_log_locked(self, msg: str) -> None:
         now_str = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
         self._logs.append(f"[{now_str}] {msg}")
         if len(self._logs) > 120:
@@ -381,7 +401,12 @@ class RotationScanner:
                 candles = compute_indicators(raw)
                 if not candles:
                     raise RuntimeError(f"Empty candles for {sym}")
-                entry = score_eclosion(sym, candles, self.conviction_threshold)
+                entry = score_eclosion(
+                    sym,
+                    candles,
+                    conviction_threshold=self.conviction_threshold,
+                    low_liq_vol_ratio=self.low_liq_vol_ratio,
+                )
 
                 with self._lock:
                     self._candles_by_symbol[sym] = candles
@@ -421,11 +446,11 @@ class RotationScanner:
             )
             top = ranking[0] if ranking else None
             if top:
-                self._append_log(
+                self._append_log_locked(
                     f"{top['symbol']} {top['phase']} ({top['score_global']}) · lot {start_idx // max(1, self.batch_size) + 1}/{batch_total}"
                 )
             elif cycle_err:
-                self._append_log(f"Erreur lot ({cycle_err} échecs)")
+                self._append_log_locked(f"Erreur lot ({cycle_err} échecs)")
 
     def start(self) -> None:
         with self._lock:
@@ -435,11 +460,16 @@ class RotationScanner:
             self._thread = threading.Thread(target=self._loop, name="nexus-rotation-scanner", daemon=True)
             self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, join_timeout: float = 2.0) -> None:
         self._stop_event.set()
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=max(0.0, join_timeout))
 
     def is_running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
@@ -450,6 +480,7 @@ class RotationScanner:
                     self._consecutive_errors += 1
                     self._last_error = str(exc)
                     self._scan_status = "Erreur"
+                    self._append_log_locked(f"Erreur boucle: {exc}")
             self._stop_event.wait(self.cycle_sleep_sec)
 
     def get_etat(self, requested_symbol: str | None = None) -> dict[str, Any]:
